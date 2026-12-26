@@ -62,7 +62,23 @@ static inline int nv_iop_convert_row(volatile unsigned *dp, const volatile unsig
     unsigned i;
     if (srcFmt == NV_IOP_FMT_BGRA) {
         if (dst30) for (i = 0; i < px; i++) dp[i] = nv_iop_bgra_to_x2b10g10r10(sp[i]);
-        else       for (i = 0; i < px; i++) dp[i] = sp[i];
+        else {
+            i = 0;
+            if (px && (((unsigned long)dp) & 7u) == 4u) { dp[0] = sp[0]; i = 1; }
+            if (i + 1 < px && (((unsigned long)(dp + i)) & 7u) == 0u) {
+                volatile unsigned long long *d64 = (volatile unsigned long long *)(dp + i);
+                const unsigned pairs = (px - i) >> 1;
+                if ((((unsigned long)(sp + i)) & 7u) == 0u) {
+                    const volatile unsigned long long *s64 = (const volatile unsigned long long *)(sp + i);
+                    for (unsigned k = 0; k < pairs; k++) d64[k] = s64[k];
+                } else {
+                    for (unsigned k = 0; k < pairs; k++)
+                        d64[k] = (unsigned long long)sp[i + 2 * k] | ((unsigned long long)sp[i + 2 * k + 1] << 32);
+                }
+                i += pairs << 1;
+            }
+            for (; i < px; i++) dp[i] = sp[i];
+        }
     } else if (srcFmt == NV_IOP_FMT_L10R) {
         if (dst30) for (i = 0; i < px; i++) dp[i] = nv_iop_l10r_to_x2b10g10r10(sp[i]);
         else       for (i = 0; i < px; i++) dp[i] = nv_iop_l10r_to_x8r8g8b8(sp[i]);

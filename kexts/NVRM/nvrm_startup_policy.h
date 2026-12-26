@@ -105,4 +105,15 @@ static inline int nvrmFallbackModelName(char *out, unsigned long outLen, const c
     return snprintf(out, outLen, "NVIDIA %s GPU (%s, 10DE:%04X)", gen, chip, deviceId & 0xffff);
 }
 
+// Whether auto-go may turn zero-copy scan-out flips (debug.nvaccel_iop_flip) on for this card's BAR1.
+// A placed BAR1 (moved away from the boot console or resized) always qualifies. An unplaced firmware BAR1 of
+// 256 MB or more also holds the scan-out and compositor swap surfaces (vramGrant parks console overlaps and
+// nvrmSurfaceBudget reserves the display + margin), so cards such as an RTX 3050 without Resizable BAR / Above 4G
+// Decoding are no longer pinned to the synchronous CPU copy path at 180 Hz. Truly small unplaced windows below
+// 256 MB (64 MB / 128 MB) stay on the copy path, and the multi-GPU / iGPU check still gates flipping separately.
+static inline bool nvrmAutoGoFlipAllowed(bool bar1Placed, unsigned long long bar1MB)
+{
+    return bar1Placed || bar1MB >= 256;
+}
+
 #endif

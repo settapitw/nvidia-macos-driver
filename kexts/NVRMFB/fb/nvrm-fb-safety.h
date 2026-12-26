@@ -394,3 +394,12 @@ static inline NvrmSurAction nvrmSurroundNext(bool formed, bool degraded, unsigne
     if (degraded && total >= 2 && up == total) return kSurReform;
     return kSurNone;
 }
+// When a registered hardware vblank callback stops firing while the head is active (for example after switching
+// refresh rates or waking from display sleep), vblFire falls back to the unsynchronized software timer. After
+// kNvrmHwVblStaleTicks consecutive silent ticks (~0.33 s at 180 Hz, ~1 s at 60 Hz), the silent callback is
+// unregistered and re-registration is requested, bounded by maxTries per mode or wake.
+enum { kNvrmHwVblStaleTicks = 60 };
+static inline bool nvrmHwVblStaleDue(bool haveCb, bool headActive, unsigned silentTicks, unsigned tries, unsigned maxTries)
+{
+    return haveCb && headActive && silentTicks >= kNvrmHwVblStaleTicks && tries < maxTries;
+}

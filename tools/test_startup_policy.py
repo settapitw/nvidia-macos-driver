@@ -61,6 +61,7 @@ int main() {
     CHECK("a dead heartbeat with classification off waits for the third timeout (the 6 s x 3 stall)", !nvrmGspTimeoutFatal(false, false, false, 1, 3) && nvrmGspTimeoutFatal(false, false, false, 3, 3));
     CHECK("a slow but healthy GSP keeps today's count with classification on", !nvrmGspTimeoutFatal(false, true, true, 1, 3) && !nvrmGspTimeoutFatal(false, true, true, 2, 3));
     CHECK("a slow but healthy GSP that keeps timing out is still failed at the threshold", nvrmGspTimeoutFatal(false, true, true, 3, 3));
+    CHECK("an unplaced 256 MB BAR1 allows zero-copy flips; 64/128 MB stay on the copy path", nvrmAutoGoFlipAllowed(false, 256) && nvrmAutoGoFlipAllowed(true, 64) && !nvrmAutoGoFlipAllowed(false, 128) && !nvrmAutoGoFlipAllowed(false, 64));
     return bad;
 }
 '''
@@ -85,6 +86,7 @@ arm("GSP timeout classification is on by default and a boot-arg override still w
 arm("a card the RM cannot name gets a model from the GPU profile", "nvrmFallbackModelName(" in nvrm)
 arm("a BAR1 that must grow past 4 GB is no longer refused outright when nothing but the window is missing", "nvrmFallbackWindowAllowed(fwBar1, newSize" in nvrm)
 arm("placeLargeBar1 resizes a firmware BAR1 above 8 GB through the proven path", "nvrmBar1ShrinkTarget(bar1Size, rbSupported, nvrmKeepBar1Size())" in nvrm)
+arm("auto-go uses nvrmAutoGoFlipAllowed for the BAR1 flip gate", "nvrmAutoGoFlipAllowed(s->fBar1Placed, bar1MB)" in nvrm)
 
 if failures:
     print("FAILED:", ", ".join(failures))

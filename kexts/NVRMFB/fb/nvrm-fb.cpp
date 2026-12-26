@@ -66,10 +66,13 @@ public:
 };
 class NVRMDisplayGate {
     IORecursiveLock *lock;
+    bool held;
 public:
-    NVRMDisplayGate() : lock(startLock()) { if (lock) IORecursiveLockLock(lock); }
-    ~NVRMDisplayGate() { if (lock) IORecursiveLockUnlock(lock); }
-    bool valid() const { return lock != nullptr; }
+    NVRMDisplayGate() : lock(startLock()), held(lock != nullptr) { if (held) IORecursiveLockLock(lock); }
+    ~NVRMDisplayGate() { if (held) IORecursiveLockUnlock(lock); }
+    void unlock() { if (held) { held = false; IORecursiveLockUnlock(lock); } }
+    void relock() { if (lock && !held) { IORecursiveLockLock(lock); held = true; } }
+    bool valid() const { return held; }
 };
 // The display gate with a deadline, for entry points a WindowServer thread sits in (mode changes). The recursive lock is shared by
 // every framebuffer and held across slow work (start-up enumeration, hot-plug relights, flip waits); an unbounded wait here
@@ -751,7 +754,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     volatile unsigned long long fHwVblCalls = 0;
     unsigned fModeSetTicks = 0;
     bool fHwVblWanted = false;
-    unsigned fHwVblTries = 0, fHwVblTickAtTry = 0, fVblTicks = 0;
+    unsigned fHwVblTries = 0, fHwVblTickAtTry = 0, fVblTicks = 0, fHwVblSilentTicks = 0;
     static void hwVblIntr(NvU64 param, NvU64 timestamp);
     static void hwVblDeliver(thread_call_param_t p0, thread_call_param_t);
     uint64_t vblPeriodAbs();
@@ -2295,13 +2298,20 @@ static IOLock *sFlipWaitLock;
 static volatile SInt32 sFlipWakeEv[8];
 void NVRMNVDAFramebuffer::flipWake(unsigned head)
 {
-    if (head < 8 && sFlipWaitLock) IOLockWakeup(sFlipWaitLock, (event_t)&sFlipWakeEv[head], false);
+    if (head < 8 && sFlipWaitLock) {
+        IOLockLock(sFlipWaitLock);
+        __atomic_add_fetch(&sFlipWakeEv[head], 1, __ATOMIC_RELEASE);
+        IOLockWakeup(sFlipWaitLock, (event_t)&sFlipWakeEv[head], false);
+        IOLockUnlock(sFlipWaitLock);
+    }
 }
 bool NVRMNVDAFramebuffer::waitFlipDone(uint64_t limitUs)
 {
     if (!sFlipWaitLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&sFlipWaitLock)) IOLockFree(l); }
     uint64_t end = 0; clock_interval_to_deadline(limitUs > 0xffffffffull ? 0xffffffffu : (uint32_t)limitUs, kMicrosecondScale, &end);
+    const unsigned h = fHead < 8 ? fHead : 0;
     for (;;) {
+        const SInt32 gen = __atomic_load_n(&sFlipWakeEv[h], __ATOMIC_ACQUIRE);
         NvBool pending = NV_TRUE;
         if (!fKms->getFlipPendingStatus(fDev, fHead, NVKMS_KAPI_LAYER_PRIMARY_IDX, &pending)) return false;
         if (!pending) return true;
@@ -2311,7 +2321,8 @@ bool NVRMNVDAFramebuffer::waitFlipDone(uint64_t limitUs)
         if (next > end) next = end;
         if (!sFlipWaitLock) { IOSleep(1); continue; }
         IOLockLock(sFlipWaitLock);
-        IOLockSleepDeadline(sFlipWaitLock, (event_t)&sFlipWakeEv[fHead < 8 ? fHead : 0], next, THREAD_UNINT);
+        if (__atomic_load_n(&sFlipWakeEv[h], __ATOMIC_ACQUIRE) == gen)
+            IOLockSleepDeadline(sFlipWaitLock, (event_t)&sFlipWakeEv[h], next, THREAD_UNINT);
         IOLockUnlock(sFlipWaitLock);
     }
 }
@@ -2626,6 +2637,7 @@ bool NVRMNVDAFramebuffer::reflip()
         lr->flags.dstXYChanged = lr->flags.dstWHChanged = NV_TRUE;
     NvBool ok = submitConfig(cfg, rep, NV_TRUE);
     fReflipRc = ok ? (int)rep->flipResult : -1;
+    if (ok) { fHwVblTries = 0; fHwVblSilentTicks = 0; }
     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
     return ok ? true : false;
 }
@@ -3143,18 +3155,30 @@ void NVRMNVDAFramebuffer::vblFire(thread_call_param_t p0, thread_call_param_t)
     // A new mode set starts the tries over.
     me->fVblTicks++;
     if (me->fModeSetTicks == 0) me->fHwVblTries = 0;
+    uint64_t nowv = 0; clock_get_uptime(&nowv); const uint64_t per = me->vblPeriodAbs();
+    const bool hwLive = me->fHwVblLast && nowv - me->fHwVblLast < 2 * per;
+    const bool headActive = me->fModeSet && !me->fHeadSlept && !me->fConsoleAperture && me->fMode.timings.pixelClockHz != 0;
+    if (hwLive || !me->fHwVblCb || !headActive) me->fHwVblSilentTicks = 0;
+    else if (me->fHwVblSilentTicks < kNvrmHwVblStaleTicks) me->fHwVblSilentTicks++;
+    if (nvrmHwVblStaleDue(me->fHwVblCb != nullptr, headActive, me->fHwVblSilentTicks, me->fHwVblTries, kHwVblMaxTries)) {
+        struct NvKmsKapiVblankIntrCallback *stale = me->fHwVblCb;
+        me->fHwVblCb = nullptr;
+        me->fHwVblLast = 0;
+        me->fHwVblSilentTicks = 0;
+        me->fKms->unregisterVblankIntrCallback(me->fDev, me->fHead, stale);
+        me->fHwVblWanted = true;
+        FBLOG("hw vblank on head %u: callback silent for %u ticks -- re-registering", me->fHead, kNvrmHwVblStaleTicks);
+    }
     if (me->fHwVblWanted && !me->fHwVblCb && (sFlipLatched[me->fHead] > 0 || me->fModeSetTicks >= 60) &&
         (me->fHwVblTries == 0 || hwVblRetryDue(me->fHwVblTries, me->fVblTicks - me->fHwVblTickAtTry))) {
         me->fHwVblTries++; me->fHwVblTickAtTry = me->fVblTicks;
         me->fHwVblCb = me->fKms->registerVblankIntrCallback(me->fDev, me->fHead, hwVblIntr, (NvU64)(uintptr_t)me);
-        if (me->fHwVblCb) me->fHwVblWanted = false;
+        if (me->fHwVblCb) { me->fHwVblWanted = false; me->fHwVblSilentTicks = 0; }
         FBLOG("hw vblank on head %u: %s after %d latched flips, %u mode ticks (try %u)", me->fHead,
               me->fHwVblCb ? "REGISTERED" : hwVblRetryDue(me->fHwVblTries, kHwVblRetryTicks) ? "REFUSED by NVKMS - timer stays, trying again" : "REFUSED by NVKMS - timer stays",
               (int)sFlipLatched[me->fHead], me->fModeSetTicks, me->fHwVblTries);
     }
-    {   uint64_t nowv = 0; clock_get_uptime(&nowv); const uint64_t per = me->vblPeriodAbs();
-        const bool hwLive = me->fHwVblLast && nowv - me->fHwVblLast < 2 * per;
-        if (!hwLive && me->fVbl.proc) { me->fVbl.proc(me->fVbl.target, me->fVbl.ref); me->fVblCalls++; } }
+    if (!hwLive && me->fVbl.proc) { me->fVbl.proc(me->fVbl.target, me->fVbl.ref); me->fVblCalls++; }
     uint64_t period = 0, now = 0;
     period = me->vblPeriodAbs();
     clock_get_uptime(&now);
@@ -3280,6 +3304,7 @@ bool NVRMNVDAFramebuffer::applyMode()
     fCurShownKnown = false;   // the mode set named no cursor
     publishFlipWait();
     fHwVblTries = 0;
+    fHwVblSilentTicks = 0;
     return ok;
 }
 
@@ -4141,6 +4166,7 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     fCurShownKnown = false;   // the mode set named no cursor
     publishFlipWait();
     fHwVblTries = 0;   // a new mode gets its own hardware-vblank tries (fModeSet stays set, so vblFire would not reset them)
+    fHwVblSilentTicks = 0;
     fCurTransform = transform;
     if (old && old != ns) fKms->destroySurface(fDev, old);
     {
@@ -5089,17 +5115,26 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
         return false;
     }
 
+    // Zeroing freshly allocated VRAM over BAR1 can take ~20 ms for an 8 MB surface (3-4 refresh periods at 180 Hz).
+    // This block is private and already accounted in gVramMappedBytes/gVramHoles, so release the display gate while
+    // clearing and probing it so flips and cursor updates are not stalled behind surface allocation.
+    gate.unlock();
     nvu_zero_wide(kva, (size_t)want);
     volatile NvU64 *q = (volatile NvU64 *)kva;
     q[0] = 0x5A5AA5A5C0FFEE01ull;
     NvU64 back = q[0];
     q[0] = 0;
-    if (back != 0x5A5AA5A5C0FFEE01ull) {
-        FBLOG("nvAllocVram(%llu): kva %s phys <phys> WROTE 0x5A5AA5A5C0FFEE01 AND READ 0x%llx — "
-              "the aperture is not live; refusing to hand this out",
-              (unsigned long long)want, kva ? "set" : "null", (unsigned long long)back);
-        fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
-        fKms->freeMemory(fDev, mem);
+    gate.relock();
+    if (back != 0x5A5AA5A5C0FFEE01ull || OSAddAtomic(0, &fStopping) || !fKms || !fDev) {
+        if (back != 0x5A5AA5A5C0FFEE01ull)
+            FBLOG("nvAllocVram(%llu): kva %s phys <phys> WROTE 0x5A5AA5A5C0FFEE01 AND READ 0x%llx — "
+                  "the aperture is not live; refusing to hand this out",
+                  (unsigned long long)want, kva ? "set" : "null", (unsigned long long)back);
+        if (fKms && fDev) {
+            fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
+            fKms->freeMemory(fDev, mem);
+        }
+        if (fBar1Base && phys >= fBar1Base) nvrmHolesRemove(&gVramHoles, phys - fBar1Base, want);
         OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
         return false;
     }
@@ -5107,7 +5142,10 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
     const UInt64 allocationCookie = gAllocations.insert(mem, want);
     if (!allocationCookie) {
         fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
-        fKms->freeMemory(fDev, mem); OSAddAtomic64(-(SInt64)want, &gVramMappedBytes); return false;
+        fKms->freeMemory(fDev, mem);
+        if (fBar1Base && phys >= fBar1Base) nvrmHolesRemove(&gVramHoles, phys - fBar1Base, want);
+        OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
+        return false;
     }
     r->allocationCookie = allocationCookie;
     advanceFlipEpoch();   // before the caller can see this memory, so it can never match an entry made for a freed one
