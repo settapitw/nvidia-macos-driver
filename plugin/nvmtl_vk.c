@@ -1527,7 +1527,9 @@ static int nvmtl_vk_initialize(void)
                                                                gm_lower ? nvmtl_game_active() : 0, nvmtl_process_exe_path(), getenv("NVMTL_GAME_BACKGROUND_TIMESLICE_US"));
         nvmtl_bg_priority_apply(&bg);
         if (bg.apply) nvlog("vk: a game is active: this client lowers its own channel group (interleave LOW, timeslice %lu us)", bg.timeslice_us); }
-      if (gp.apply) nvlog("vk: Game Mode GPU priority: interleave HIGH, timeslice %lu us for this process", gp.timeslice_us); }
+      if (gp.apply) nvlog("vk: Game Mode GPU priority: interleave HIGH, timeslice %lu us for this process", gp.timeslice_us);
+      if (nvmtl_compositor_priority_apply(getprogname(), g_live_pre.pinned, getenv("NVMTL_WS_GPU_PRIORITY")))
+        nvlog("vk: compositor GPU priority: interleave HIGH for WindowServer"); }
     VKCK(pvkCreateDevice(g_pdev, &dci, NULL, &g_dev), "vkCreateDevice");
     nvmtl_live_start(g_live_pre.raise_sw, g_live_pre.lower_sw, g_live_pre.is_game, g_live_pre.pinned);
     DEVICE_FNS(LOAD_D)

@@ -1541,15 +1541,24 @@ static void nvmtl_vram_tag_set(IOSurfaceRef surf, NSUInteger plane, uint32_t see
     CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_vram_tag_key(plane);
     IOSurfaceSetValue(surf, k, d); CFRelease(k); CFRelease(d);
 }
+#include <os/lock.h>
+#include "nvmtl_busy_wait_policy.h"
 typedef struct { uint32_t magic, done; uint64_t stamp_ns, seq; int32_t pid; uint32_t pad; } nvmtl_busy_tag;
 #define NVMTL_BUSY_MAGIC 0x4255535au
-#define NVMTL_BUSY_WAIT_NS  (10ull * 1000 * 1000)
 #define NVMTL_BUSY_STALE_NS (100ull * 1000 * 1000)
 #define NVMTL_BUSY_POLL_US 100
-static CFStringRef nvmtl_busy_key(NSUInteger plane) { return CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLBusyAt:p%lu"), (unsigned long)plane); }
+static CFStringRef nvmtl_busy_key_get(NSUInteger plane, int *owned)
+{
+    static CFStringRef const kFixed[4] = { CFSTR("NVMTLBusyAt:p0"), CFSTR("NVMTLBusyAt:p1"), CFSTR("NVMTLBusyAt:p2"), CFSTR("NVMTLBusyAt:p3") };
+    if (plane < 4) { *owned = 0; return kFixed[plane]; }
+    *owned = 1;
+    return CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLBusyAt:p%lu"), (unsigned long)plane);
+}
 static int nvmtl_busy_read(IOSurfaceRef surf, NSUInteger plane, nvmtl_busy_tag *out)
 {
-    CFStringRef k = nvmtl_busy_key(plane); CFTypeRef v = IOSurfaceCopyValue(surf, k); CFRelease(k);
+    int owned = 0; CFStringRef k = nvmtl_busy_key_get(plane, &owned);
+    CFTypeRef v = IOSurfaceCopyValue(surf, k);
+    if (owned) CFRelease(k);
     nvmtl_busy_tag t = { 0, 0, 0, 0, 0, 0 };
     int ok = v && CFGetTypeID(v) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)v) == (CFIndex)sizeof t;
     if (ok) memcpy(&t, CFDataGetBytePtr((CFDataRef)v), sizeof t);
@@ -1561,8 +1570,11 @@ static int nvmtl_busy_read(IOSurfaceRef surf, NSUInteger plane, nvmtl_busy_tag *
 static void nvmtl_busy_write(IOSurfaceRef surf, NSUInteger plane, uint64_t seq, int done)
 {
     nvmtl_busy_tag t = { NVMTL_BUSY_MAGIC, (uint32_t)done, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW), seq, getpid(), 0 };
-    CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_busy_key(plane);
-    IOSurfaceSetValue(surf, k, d); CFRelease(k); CFRelease(d);
+    CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t);
+    int owned = 0; CFStringRef k = nvmtl_busy_key_get(plane, &owned);
+    IOSurfaceSetValue(surf, k, d);
+    if (owned) CFRelease(k);
+    CFRelease(d);
 }
 static int nvmtl_busy_foreign(IOSurfaceRef surf, NSUInteger plane)
 {
@@ -1571,15 +1583,62 @@ static int nvmtl_busy_foreign(IOSurfaceRef surf, NSUInteger plane)
 }
 static void nvmtl_busy_wait(IOSurfaceRef surf, NSUInteger plane)
 {
+    static int is_ws = -1;
+    static uint64_t budget_ns = 0;
+    static struct nvmtl_busy_cooldown g_busy_cd;
+    static os_unfair_lock g_busy_cd_lock = OS_UNFAIR_LOCK_INIT;
+    if (is_ws < 0) {
+        const char *me = getprogname();
+        is_ws = (me && !strcmp(me, "WindowServer")) ? 1 : 0;
+        budget_ns = nvmtl_busy_wait_budget_ns(is_ws, getenv("NVMTL_BUSY_WAIT_US"));
+    }
     nvmtl_busy_tag t;
-    if (!nvmtl_busy_read(surf, plane, &t) || t.done || t.pid == getpid()) return;
+    const uint32_t sid = (uint32_t)IOSurfaceGetID(surf);
+    if (!nvmtl_busy_read(surf, plane, &t) || t.pid == getpid()) return;
+    if (t.done) {
+        if (is_ws) { os_unfair_lock_lock(&g_busy_cd_lock); nvmtl_busy_cooldown_clear(&g_busy_cd, sid, (uint32_t)plane); os_unfair_lock_unlock(&g_busy_cd_lock); }
+        return;
+    }
+    if (!budget_ns) return;
     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     if (t.stamp_ns <= t0 && t0 - t.stamp_ns > NVMTL_BUSY_STALE_NS) return;
+    uint64_t limit_ns = budget_ns;
+    if (is_ws) {
+        os_unfair_lock_lock(&g_busy_cd_lock);
+        const int cool = nvmtl_busy_cooldown_active(&g_busy_cd, sid, (uint32_t)plane, t.pid, t0);
+        if (!cool) limit_ns = nvmtl_busy_ws_remaining_ns(&g_busy_cd, budget_ns, t0);
+        os_unfair_lock_unlock(&g_busy_cd_lock);
+        if (cool || !limit_ns) return;
+    }
     for (;;) {
         usleep(NVMTL_BUSY_POLL_US);
-        if (!nvmtl_busy_read(surf, plane, &t) || t.done || t.pid == getpid()) return;
         const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-        if (now - t0 > NVMTL_BUSY_WAIT_NS || (t.stamp_ns <= now && now - t.stamp_ns > NVMTL_BUSY_STALE_NS)) return;
+        if (!nvmtl_busy_read(surf, plane, &t) || t.pid == getpid()) {
+            if (is_ws) { os_unfair_lock_lock(&g_busy_cd_lock); nvmtl_busy_ws_account_wait(&g_busy_cd, now - t0, now); os_unfair_lock_unlock(&g_busy_cd_lock); }
+            return;
+        }
+        if (t.done) {
+            if (is_ws) {
+                os_unfair_lock_lock(&g_busy_cd_lock);
+                nvmtl_busy_ws_account_wait(&g_busy_cd, now - t0, now);
+                nvmtl_busy_cooldown_clear(&g_busy_cd, sid, (uint32_t)plane);
+                os_unfair_lock_unlock(&g_busy_cd_lock);
+            }
+            return;
+        }
+        if (now - t0 > limit_ns) {
+            if (is_ws) {
+                os_unfair_lock_lock(&g_busy_cd_lock);
+                nvmtl_busy_ws_account_wait(&g_busy_cd, now - t0, now);
+                nvmtl_busy_cooldown_note_timeout(&g_busy_cd, sid, (uint32_t)plane, t.pid, now);
+                os_unfair_lock_unlock(&g_busy_cd_lock);
+            }
+            return;
+        }
+        if (t.stamp_ns <= now && now - t.stamp_ns > NVMTL_BUSY_STALE_NS) {
+            if (is_ws) { os_unfair_lock_lock(&g_busy_cd_lock); nvmtl_busy_ws_account_wait(&g_busy_cd, now - t0, now); os_unfair_lock_unlock(&g_busy_cd_lock); }
+            return;
+        }
     }
 }
 // Shared family-VRAM imports (nvmtl_import_cache.h). OFF unless NVMTL_SURF_IMPORT_CACHE=1: it is proven by

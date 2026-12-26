@@ -153,4 +153,21 @@ static inline struct nvmtl_live_action nvmtl_live_decide(const char *raise_sw, c
     return a;
 }
 
+/* The desktop compositor (WindowServer) needs high GPU interleave priority so short desktop composites are not
+ * queued behind heavy concurrent Metal clients (such as Xcode Simulator / backboardd) on entry-level GPUs.
+ * Applied only when the process is WindowServer, the user did not pin NVRM_TSG_Q0_HIGH / NVRM_TSG_TIMESLICE_US,
+ * and NVMTL_WS_GPU_PRIORITY is not "0". Returns 1 when applied. */
+static inline int nvmtl_compositor_priority_decide(const char *progname, int user_pinned, const char *ws_prio_env)
+{
+    if (user_pinned || !progname || strcmp(progname, "WindowServer")) return 0;
+    if (ws_prio_env && !strcmp(ws_prio_env, "0")) return 0;
+    return 1;
+}
+static inline int nvmtl_compositor_priority_apply(const char *progname, int user_pinned, const char *ws_prio_env)
+{
+    if (!nvmtl_compositor_priority_decide(progname, user_pinned, ws_prio_env)) return 0;
+    setenv("NVRM_TSG_Q0_HIGH", "1", 0);
+    return 1;
+}
+
 #endif

@@ -1371,11 +1371,18 @@ static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!t) return;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
     if (cb && r->_surf && [cb->_surfOverwrites containsObject:r]) return;
+    // A surface already checked in this command buffer whose seed has not moved needs no repeated cross-process
+    // busy-wait poll when CoreAnimation binds the same window texture across multiple draws/tiles in one pass.
+    if (cb && r->_surf && [cb->_surfSyncedInCb containsObject:r] && r->_surfSynced && IOSurfaceGetSeed(r->_surf) == r->_surfSeed) return;
     // A prior committed buffer defines this GPU backing's contents.
     // Importing the old CPU surface here would run ahead of this buffer and
     // overwrite that earlier GPU write. Queue order or the application's event supplies the dependency.
     if (nvmtl_surface_pending_write(cb, r)) return;
     [t nvmtlSurfaceIn];
+    if (cb && r->_surf) {
+        if (!cb->_surfSyncedInCb) cb->_surfSyncedInCb = [NSMutableSet new];
+        [cb->_surfSyncedInCb addObject:r];
+    }
 }
 static unsigned nvmtl_surf_id(NVMTLTexture *t) { NVMTLTexture *r = (t && t->_parent) ? t->_parent : t; return (r && r->_surf) ? (unsigned)IOSurfaceGetID(r->_surf) : 0u; }
 static int nvmtl_noseed(void) { static uint64_t next; static int on; uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);

@@ -58,12 +58,15 @@ static inline void nvx2_memcpy(void *d, const void *s, size_t n) { __asm__ __vol
 
 extern "C" {
 
-// GPU profiling and channel priority are for administrators, as on Linux, where this answers from CAP_PERFMON and
-// CAP_SYS_NICE. RM's own kernel clients do not come through here. Any other right is refused.
+// GPU profiling is for administrators; channel priority (RS_ACCESS_NICE) is for administrators and the window server
+// (nvrm_uid_privileged, uid 0 or 88) so the compositor can raise its GPU channel group above heavy user clients.
+// RM's own kernel clients do not come through here. Any other right is refused.
 NvBool NV_API_CALL os_check_access(RsAccessRight accessRight)
 {
     TRC;
-    return (accessRight == RS_ACCESS_PERFMON || accessRight == RS_ACCESS_NICE) ? os_is_administrator() : NV_FALSE;
+    if (accessRight == RS_ACCESS_PERFMON) return os_is_administrator();
+    if (accessRight == RS_ACCESS_NICE) return (os_is_administrator() || nvrm_uid_privileged((uint32_t)kauth_getuid())) ? NV_TRUE : NV_FALSE;
+    return NV_FALSE;
 }
 NvU32  NV_API_CALL os_get_current_process_flags(void) { TRC; return 0; }
 NvBool NV_API_CALL nv_requires_dma_remap(nv_state_t *nv) { TRC; return NV_FALSE; }
