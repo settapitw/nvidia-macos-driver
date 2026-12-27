@@ -17,6 +17,7 @@
 #include "nvmtl_icb_range.h"
 #include "nvmtl_yuv422.h"
 #include "nvmtl_cmd_refusal.h"
+#include "nvmtl_opt_tex_cache.h"
 
 static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
     const NSUInteger stride = 2 * sizeof(uint32_t) + sizeof(void *) + 16;
@@ -70,7 +71,9 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->
 @end
 @interface NVMTLFunction : NSObject <MTLFunction> { @public NSData *_spirv; NSString *_fname; NSString *_stage; NSString *_air; NSDictionary *_fc; NSArray *_embedded; unsigned char _bcHash[32]; BOOL _bcHashed;
   NSDictionary *_refl; NSDictionary *_airNames; NSArray *_arguments;
-  id _lib; id _fcv; NSString *_specName; BOOL _needsLink; } @end
+  id _lib; id _fcv; NSString *_specName; BOOL _needsLink;
+  NSArray *_staticSamplers; NSArray *_embeddedPlan; uint32_t _staticKeepMask, _embeddedKeepMask;
+  _Atomic int _staticSamplersReady, _embeddedPlanReady; } @end
 NSDictionary *nvmtl_function_reflection(NVMTLFunction *function);
 NSDictionary *nvmtl_air_names(NVMTLFunction *function);
 uint64_t nvmtl_resid_for_texture(id t);
@@ -119,7 +122,7 @@ extern id gNVMTLMainDevice;
   NSData *_raw; id _appleTwin; BOOL _twinTried; NSString *_rawPath; } @end
 @interface NVMTLRenderPipelineState : NSObject <MTLRenderPipelineState> { @public nvk_pipeline _p;
   NSString *_vname, *_fname, *_blend, *_vdesc; MTLRenderPipelineDescriptor *_descriptor; NSMutableDictionary *_samplerVariants;
-  NVMTLFunction *_linkedVert, *_linkedFrag; uint32_t _a8mask; } @end
+  NVMTLFunction *_linkedVert, *_linkedFrag, *_descVert, *_descFrag; uint32_t _a8mask; } @end
 @interface NVMTLCommandQueue : NSObject <MTLCommandQueue> {
   // _resSets: the residency sets this queue was given. A set retains its allocations, so holding the
   // set is what keeps them alive; without this nobody did, and an app that handed its only reference
@@ -293,7 +296,7 @@ id<MTLCounterSet> nvmtl_timestamp_counter_set(void);
 } @end
 void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 #include <os/lock.h>
-@interface NVMTLResSet : NSMutableSet { @public NSMutableSet *_s; os_unfair_lock _lk; const void *_mru[8]; unsigned _mruNext; }
+@interface NVMTLResSet : NSMutableSet { @public NSMutableSet *_s; os_unfair_lock _lk; const void *_mru[64]; unsigned _mruNext; }
 - (NVMTLResSet *)nvmtlTakeAll;
 @end
 @interface NVMTLFunction () { @public NSString *_label; } @end
@@ -366,7 +369,7 @@ typedef struct { nvk_image img; uint32_t key[12]; NSUInteger off, len; } nvmtl_p
 // What this buffer last put in the Metal 4 address table: base, end, and the table epoch at the time. -gpuAddress
 // skips the table (one global lock) while all three still hold - see nvmtl_m4_note_current.
 @interface NVMTLBuffer () { @public _Atomic uint64_t _m4note[3]; } @end
-@interface NVMTLTexture () { @public BOOL _bparkable; } @end
+@interface NVMTLTexture () { @public BOOL _bparkable, _oparkable; nvmtl_otc_key _okey; } @end
 static void nvmtl_heap_park(NVMTLHeap *h, nvk_image *img, const uint32_t *key, NSUInteger off, NSUInteger len);
 void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared);
 @interface NVMTLIndirectCommandBuffer () { @public uint32_t _purge; } @end

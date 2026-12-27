@@ -453,6 +453,7 @@ private:
     static IOReturn sForgetToken(OSObject *target, void *reference, IOExternalMethodArguments *args);
 public:
     volatile UInt32 fEvtSeq = 0;
+    volatile SInt32 fEvtWaiters = 0;
     UInt32 fEvtMagic = 0x4e564556u;
     static NVRMUserClient *fromNvfp(nv_file_private_t *p);
     int  pid() const { return fPid; }
@@ -3042,7 +3043,12 @@ extern "C" void NV_API_CALL nv_post_event(nv_event_t *event, NvHandle hEvent, Nv
 {
     const SInt64 k = OSIncrementAtomic64(&gNvEvtPosts);
     NVRMUserClient *c = event ? NVRMUserClient::fromNvfp(event->nvfp) : NULL;
-    if (c) { OSIncrementAtomic64(&gNvEvtMatched); OSIncrementAtomic((volatile SInt32 *)&c->fEvtSeq); thread_wakeup((event_t)&c->fEvtSeq); }
+    if (c) {
+        OSIncrementAtomic64(&gNvEvtMatched);
+        __atomic_add_fetch(&c->fEvtSeq, 1u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&c->fEvtWaiters, __ATOMIC_SEQ_CST) > 0)
+            thread_wakeup((event_t)&c->fEvtSeq);
+    }
     if (k == 999 || k == 99999 || k == 999999)
         OSReportWithBacktrace("NVRM-xnu: post #%lld caller chain (nv_post_event at %p, isr-thread %d)", (long long)k + 1,
                               (void *)&nv_post_event, current_thread() == nv_xnu_isr_thread);
@@ -3058,7 +3064,7 @@ IOReturn NVRMUserClient::sWaitEvent(OSObject *target, void *reference, IOExterna
     const UInt32 seen = (UInt32)args->scalarInput[0];
     uint64_t us = args->scalarInput[1]; if (us > 100000) us = 100000;
     OSIncrementAtomic64(&gNvEvtWaits);
-    if (us && me->fEvtSeq == seen) {
+    if (us && __atomic_load_n(&me->fEvtSeq, __ATOMIC_ACQUIRE) == seen) {
         // OSIncrementAtomic returns the value before the increment.
         if (OSIncrementAtomic(&gNvEvtSleepers) >= kNvEvtMaxSleepers) {
             // At the ceiling: return the current sequence without parking. This
@@ -3066,14 +3072,17 @@ IOReturn NVRMUserClient::sWaitEvent(OSObject *target, void *reference, IOExterna
             // result it could not already have seen.
             OSDecrementAtomic(&gNvEvtSleepers);
         } else {
+            __atomic_add_fetch(&me->fEvtWaiters, 1, __ATOMIC_SEQ_CST);
             assert_wait_timeout((event_t)&me->fEvtSeq, THREAD_ABORTSAFE, (uint32_t)us, NSEC_PER_USEC);
-            if (me->fEvtSeq != seen) thread_wakeup((event_t)&me->fEvtSeq);
+            if (__atomic_load_n(&me->fEvtSeq, __ATOMIC_SEQ_CST) != seen)
+                thread_wakeup((event_t)&me->fEvtSeq);
             OSIncrementAtomic64(&gNvEvtSlept);
             (void)thread_block(THREAD_CONTINUE_NULL);
+            __atomic_sub_fetch(&me->fEvtWaiters, 1, __ATOMIC_SEQ_CST);
             OSDecrementAtomic(&gNvEvtSleepers);
         }
     }
-    args->scalarOutput[0] = me->fEvtSeq;
+    args->scalarOutput[0] = __atomic_load_n(&me->fEvtSeq, __ATOMIC_ACQUIRE);
     return kIOReturnSuccess;
 }
 IOReturn NVRMUserClient::sBindFd(OSObject *target, void *reference, IOExternalMethodArguments *args)

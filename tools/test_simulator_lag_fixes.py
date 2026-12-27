@@ -60,6 +60,7 @@ C_HARNESS = r'''
 #include "nvmtl_busy_wait_policy.h"
 #include "nvmtl_game_priority.h"
 #include "nvmtl_import_cache.h"
+#include "nvmtl_opt_tex_cache.h"
 #include "nvmtl_mem.h"
 #include "nvrm_caller_policy.h"
 
@@ -270,6 +271,54 @@ int main(void)
         sim_os_check_access(2, 501) == 0 &&
         sim_os_check_access(3, 501) == 0);
 
+    /* --- Optimal texture recycle cache (nvmtl_opt_tex_cache.h) --- */
+    {
+        arm("OTC defaults ON for WindowServer, opt-out with 0, opt-in for other processes",
+            nvmtl_otc_default_on("WindowServer", NULL) == 1 &&
+            nvmtl_otc_default_on("WindowServer", "0") == 0 &&
+            nvmtl_otc_default_on("Simulator", NULL) == 0 &&
+            nvmtl_otc_default_on("Simulator", "1") == 1 &&
+            nvmtl_otc_default_on(NULL, NULL) == 0);
+        arm("OTC budget scales by VRAM size",
+            nvmtl_otc_budget_bytes(4ull << 30) == (32u << 20) &&
+            nvmtl_otc_budget_bytes(8ull << 30) == (64u << 20));
+
+        nvmtl_otc c;
+        memset(&c, 0, sizeof c);
+        nvmtl_otc_key k1 = { 512, 512, 44, 4, 0, 4, 0, 2, 1 };
+        nvmtl_otc_key k2 = { 512, 512, 44, 4, 0, 5, 0, 2, 1 };
+        uint64_t p1 = 0x1111, p2 = 0x2222, p3 = 0x3333, out = 0;
+        uint64_t ev[8] = {0};
+        unsigned nev = 99;
+        int ok1 = nvmtl_otc_put(&c, &k1, 1u << 20, 1000, 3u << 20, &p1, sizeof p1, ev, 8, &nev);
+        int ok2 = nvmtl_otc_put(&c, &k1, 1u << 20, 2000, 3u << 20, &p2, sizeof p2, ev, 8, &nev);
+        arm("OTC parks matching entries and does not evict under budget",
+            ok1 == 1 && ok2 == 1 && nev == 0 && c.count == 2 && c.bytes == (2u << 20));
+
+        int miss_other = nvmtl_otc_take(&c, &k2, &out, sizeof out);
+        int hit_lifo = nvmtl_otc_take(&c, &k1, &out, sizeof out) && out == p2;
+        arm("OTC matches all key fields and pops LIFO",
+            miss_other == 0 && hit_lifo == 1 && c.count == 1 && c.bytes == (1u << 20));
+
+        /* Budget eviction: 1 MiB already parked (p1), adding 2.5 MiB into 3 MiB budget evicts p1 */
+        int ok3 = nvmtl_otc_put(&c, &k2, (5u << 19), 3000, 3u << 20, &p3, sizeof p3, ev, 8, &nev);
+        arm("OTC evicts oldest entry when exceeding byte budget",
+            ok3 == 1 && nev == 1 && ev[0] == p1 && c.count == 1 && c.bytes == (5u << 19));
+
+        /* Oversized single entry is refused without disturbing existing entries */
+        uint64_t pbig = 0x4444;
+        int okbig = nvmtl_otc_put(&c, &k1, (17u << 20), 4000, 64u << 20, &pbig, sizeof pbig, ev, 8, &nev);
+        arm("OTC refuses entries larger than max single image size",
+            okbig == 0 && nev == 0 && c.count == 1);
+
+        /* TTL expiry sweeps old entries and keeps fresh ones */
+        uint64_t exp[8] = {0};
+        unsigned nexp0 = nvmtl_otc_expire(&c, 5000, 4000, exp, sizeof exp[0], 8);
+        unsigned nexp1 = nvmtl_otc_expire(&c, 7000, 4000, exp, sizeof exp[0], 8);
+        arm("OTC expires entries only once TTL has elapsed",
+            nexp0 == 0 && nexp1 == 1 && exp[0] == p3 && c.count == 0 && c.bytes == 0);
+    }
+
     return fails ? 1 : 0;
 }
 '''
@@ -359,6 +408,56 @@ check('os-xnu2.cpp keeps RS_ACCESS_PERFMON root-only and grants RS_ACCESS_NICE t
       and 'if (accessRight == RS_ACCESS_NICE) return (os_is_administrator() || nvrm_uid_privileged((uint32_t)kauth_getuid())) ? NV_TRUE : NV_FALSE;' in acc_fn
       and 'return NV_FALSE;' in acc_fn
       and 'return NV_TRUE;' not in acc_fn)
+
+# Optimal texture recycle cache + WindowServer default NVMTL_IMAGE_POOL wiring
+check('NVMTLDevice.m wires optimal texture recycle park into newTextureWithDescriptor:',
+      'nvmtl_otc_take_image(&okey, &t->_i)' in dev_m and 't->_oparkable = YES;' in dev_m)
+check('NVMTLObjects.m parks eligible optimal textures on dealloc before nvmtl_vk_image_destroy',
+      'nvmtl_otc_put_image(&_i, &_okey);' in obj_m)
+img_pool_fn = vk_c.split('static int image_pool_bind(nvk_image *out)')[1].split('\n}\n')[0]
+check('nvmtl_vk.c defaults NVMTL_IMAGE_POOL on for WindowServer with NVMTL_IMAGE_POOL=0 opt-out',
+      '!strcmp(pn, "WindowServer")' in img_pool_fn and "e[0] != '0'" in img_pool_fn)
+
+# Global descriptor set recycle pool wiring
+vk_h = (ROOT / 'plugin/nvmtl_vk.h').read_text()
+check('nvmtl_vk.h carries kind on nvk_setref and stores nvk_setref in dcache',
+      'typedef struct { void *pool, *set; uint8_t kind; } nvk_setref;' in vk_h
+      and 'nvk_setref dcache[32];' in vk_h)
+retire_fn = vk_c.split('static void nvmtl_cmd_retire(nvk_cmdbuf *c)')[1].split('\n}\n')[0]
+check('nvmtl_vk.c recycles eligible descriptor sets on retire only when keep > 0',
+      'nvmtl_desc_free_refs_locked(c->dcache, c->ndcache, 1);' in retire_fn
+      and 'nvmtl_desc_free_refs_locked(c->sets, c->nsets, keep > 0);' in retire_fn
+      and 'g_desc_free[gl][--g_desc_nfree[gl]]' in vk_c)
+
+# Direct ivars in NVMTLEmbedded.m + NVMTLResSet 64-slot hash cache
+emb_m = (ROOT / 'plugin/NVMTLEmbedded.m').read_text()
+check('NVMTLEmbedded.m caches static samplers and embedded plan on NVMTLFunction ivars without objc_getAssociatedObject',
+      'objc_getAssociatedObject' not in emb_m
+      and 'fn->_staticSamplersReady' in emb_m
+      and 'fn->_embeddedPlanReady' in emb_m
+      and 'fn->_staticKeepMask' in emb_m
+      and 'fn->_embeddedKeepMask' in emb_m)
+check('NVMTLObjects.h/m use 64-slot O(1) direct-mapped cache in NVMTLResSet and cached stage functions',
+      'const void *_mru[64];' in obj_h
+      and 'nvmtl_resset_slot(' in obj_m
+      and '_ps->_descVert' in obj_m and '_ps->_descFrag' in obj_m)
+
+# Kernel NVRM event wakeup elision and os_map_kernel_space chat gating
+nvrm_cpp = (ROOT / 'kexts/NVRM/NVRM.cpp').read_text()
+osx_cpp = (ROOT / 'kexts/NVRM/os-xnu.cpp').read_text()
+post_fn = nvrm_cpp.split('nv_post_event(nv_event_t *event')[1].split('\n}\n')[0]
+wait_fn = nvrm_cpp.split('NVRMUserClient::sWaitEvent(')[1].split('\n}\n')[0]
+map_fn = osx_cpp.split('void *NV_API_CALL os_map_kernel_space(')[1].split('NvU64 nv_xnu_phys_for_kernel_va')[0]
+check('NVRM.cpp elides thread_wakeup in nv_post_event when fEvtWaiters == 0 with seq_cst Dekker ordering',
+      'volatile SInt32 fEvtWaiters = 0;' in nvrm_cpp
+      and '__atomic_add_fetch(&c->fEvtSeq, 1u, __ATOMIC_SEQ_CST)' in post_fn
+      and '__atomic_load_n(&c->fEvtWaiters, __ATOMIC_SEQ_CST) > 0' in post_fn
+      and '__atomic_add_fetch(&me->fEvtWaiters, 1, __ATOMIC_SEQ_CST)' in wait_fn
+      and '__atomic_sub_fetch(&me->fEvtWaiters, 1, __ATOMIC_SEQ_CST)' in wait_fn)
+check('os-xnu.cpp gates normal os_map_kernel_space kprintf behind nv_xnu_chat() while keeping error logs unconditional',
+      'if (nv_xnu_chat()) kprintf("NVRM-xnu: >os_map_kernel_space' in map_fn
+      and 'if (nv_xnu_chat()) kprintf("NVRM-xnu:   mapped ->' in map_fn
+      and 'kprintf("NVRM-xnu:   withPhysicalAddress FAILED' in map_fn)
 
 print(f'\nTotal failures: {fails}')
 sys.exit(1 if fails else 0)

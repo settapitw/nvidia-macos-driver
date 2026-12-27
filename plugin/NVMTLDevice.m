@@ -1456,6 +1456,78 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     nvlog("newTextureWithDescriptor: %lux%lu 4:2:2 format %lu as full-width RGBA8 -> %p", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat, (__bridge void *)t);
     return t;
 }
+static nvmtl_otc g_otc;
+static os_unfair_lock g_otc_lock = OS_UNFAIR_LOCK_INIT;
+static uint64_t g_otc_last_sweep;
+static _Atomic uint64_t g_otc_hits, g_otc_misses, g_otc_parked, g_otc_evicted;
+static int nvmtl_otc_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_WS_IMG_RECYCLE");
+        on = nvmtl_otc_default_on(getprogname(), e);
+        nvlog("optimal image recycle: %s (NVMTL_WS_IMG_RECYCLE=%s)", on ? "ON" : "OFF", e ?: "unset");
+    }
+    return on;
+}
+static size_t nvmtl_otc_max_bytes(void) {
+    static size_t cap;
+    if (!cap) cap = nvmtl_otc_budget_bytes(nvmtl_vk_vram_bytes());
+    return cap;
+}
+static void nvmtl_otc_sweep_expired(uint64_t now) {
+    if (now < g_otc_last_sweep + 500000000ull) return;
+    nvk_image expired[NVMTL_OTC_SLOTS];
+    unsigned n = 0;
+    os_unfair_lock_lock(&g_otc_lock);
+    if (now >= g_otc_last_sweep + 500000000ull) {
+        g_otc_last_sweep = now;
+        n = nvmtl_otc_expire(&g_otc, now, 4000000000ull, expired, sizeof(nvk_image), NVMTL_OTC_SLOTS);
+    }
+    os_unfair_lock_unlock(&g_otc_lock);
+    for (unsigned i = 0; i < n; i++) {
+        nvmtl_vk_image_destroy(&expired[i]);
+        atomic_fetch_add(&g_otc_evicted, 1);
+    }
+}
+static int nvmtl_otc_take_image(const nvmtl_otc_key *key, nvk_image *out) {
+    _Static_assert(sizeof(nvk_image) <= NVMTL_OTC_PAYLOAD, "nvk_image exceeds NVMTL_OTC_PAYLOAD");
+    if (!nvmtl_otc_on()) return 0;
+    os_unfair_lock_lock(&g_otc_lock);
+    const int hit = nvmtl_otc_take(&g_otc, key, out, sizeof *out);
+    os_unfair_lock_unlock(&g_otc_lock);
+    if (hit) {
+        nvmtl_vk_image_recycled(out);
+        const uint64_t h = atomic_fetch_add(&g_otc_hits, 1) + 1;
+        if (h == 1 || (h & 0xFFF) == 0)
+            nvlog("optimal image recycle: %llu hits, %llu misses, %llu parked, %llu evicted",
+                  (unsigned long long)h, (unsigned long long)atomic_load(&g_otc_misses),
+                  (unsigned long long)atomic_load(&g_otc_parked), (unsigned long long)atomic_load(&g_otc_evicted));
+        return 1;
+    }
+    atomic_fetch_add(&g_otc_misses, 1);
+    return 0;
+}
+static void nvmtl_otc_put_image(nvk_image *img, const nvmtl_otc_key *key) {
+    if (!img || !img->img || !nvmtl_otc_on()) return;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    nvmtl_otc_sweep_expired(now);
+    const size_t bytes = img->alloc ? img->alloc : (size_t)img->w * (size_t)img->h * (size_t)(img->bpp ? img->bpp : 4);
+    nvk_image evicted[NVMTL_OTC_SLOTS];
+    unsigned nevict = 0;
+    os_unfair_lock_lock(&g_otc_lock);
+    const int parked = nvmtl_otc_put(&g_otc, key, bytes, now, nvmtl_otc_max_bytes(),
+                                     img, sizeof *img, evicted, NVMTL_OTC_SLOTS, &nevict);
+    os_unfair_lock_unlock(&g_otc_lock);
+    if (parked) {
+        nvmtl_vk_image_parked(img);
+        memset(img, 0, sizeof *img);
+        atomic_fetch_add(&g_otc_parked, 1);
+    }
+    for (unsigned i = 0; i < nevict; i++) {
+        nvmtl_vk_image_destroy(&evicted[i]);
+        atomic_fetch_add(&g_otc_evicted, 1);
+    }
+}
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
     if (nvmtl_vk_init()) return nil;
     if (d.textureType == MTLTextureTypeTextureBuffer) {
@@ -1492,8 +1564,20 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
         if (wantStex) { static _Atomic unsigned long msw; const unsigned long k = atomic_fetch_add(&msw, 1) + 1;
             if (!(k & (k - 1))) nvlog("newTextureWithDescriptor: %lu multisample texture(s) asked for ShaderWrite - created like Apple (M1/D300 create them); no storage view", k); }
         if (nvmtl_vk_image_create_ms_full((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)d.sampleCount, (uint32_t)d.textureType, (uint32_t)d.arrayLength, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
-    } else
-    if (nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex, (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; }
+    } else {
+        const uint32_t ow = (uint32_t)d.width, oh = (uint32_t)d.height;
+        const uint32_t omips = (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1);
+        const uint32_t otype = (uint32_t)d.textureType;
+        const uint32_t olayers = nvmtl_vk_layers_for_desc(otype, (uint32_t)d.arrayLength, (uint32_t)d.depth);
+        const nvmtl_otc_key okey = { ow, oh, vkf, bpp, (uint32_t)a8, omips, (uint32_t)wantStex, otype, olayers };
+        if (!nvmtl_otc_take_image(&okey, &t->_i)) {
+            if (nvmtl_vk_image_create_typed(ow, oh, vkf, bpp, a8, omips, wantStex, otype, olayers, &t->_i)) {
+                nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil;
+            }
+        }
+        t->_oparkable = YES;
+        t->_okey = okey;
+    }
     nvmtl_alloc_ok();
     t->_q = nvmtl_device_queue();
     t->_stex = t->_i.storage == 1;
@@ -2438,6 +2522,8 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
             (unsigned long)ad.offset, (unsigned long)ld.stride, (unsigned long)ld.stepFunction, (unsigned long)ld.stepRate];
     }
     ps->_vdesc = vdesc; ps->_descriptor = [d copy];
+    ps->_descVert = (NVMTLFunction *)ps->_descriptor.vertexFunction;
+    ps->_descFrag = (NVMTLFunction *)ps->_descriptor.fragmentFunction;
     /* _descriptor keeps the caller's (unlinked) functions; a pixel-sampler variant re-translates from these, the
      * stages the pipeline was actually built from (RenderBox's custom_fn fragments only translate once linked). */
     ps->_linkedVert = vf; ps->_linkedFrag = noFrag ? nil : ff;
