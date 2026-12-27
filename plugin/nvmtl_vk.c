@@ -3116,7 +3116,8 @@ typedef struct { nvmtl_slot s[2][NVMTL_NBIND];
                  uint64_t hzdirty[2][(NVMTL_NBIND + 63) / 64];
                  uint64_t hzbound[2][(NVMTL_NBIND + 63) / 64];   /* slots holding a tracked resource */
                  uint32_t hzseen[2][NVMTL_NBIND];   /* region<<1|write the slot was last collected in */
-                 uint32_t hzany; } nvmtl_bindtable;   /* some dirty bit is set */
+                 uint32_t hzany;   /* some dirty bit is set */
+                 uint32_t buf_hi[2], tex_hi[2]; } nvmtl_bindtable;
 // The model asks for the reads a barrier's destination must cover and for an image's access layout; this layer keeps
 // the whole read mask and the optimized layouts.
 static inline VkAccessFlags nvmtl_dst_reads(void) { return VK_ACCESS_MEMORY_READ_BIT; }
@@ -3855,6 +3856,11 @@ static int nvmtl_bind_slot(nvk_cmdbuf *c, uint32_t set, uint32_t binding, uint8_
     }
     if (sl->kind != kind || sl->h != h) nvmtl_hz_slot_bound(c, t, set, binding, kind, h);   // hazard keys change only with the handle
     sl->kind = kind; sl->h = h; sl->off = off;
+    if (kind == NVMTL_SLOT_BUF && binding < NVMTL_NBUF && binding + 1 > t->buf_hi[set]) t->buf_hi[set] = binding + 1;
+    else if (kind == NVMTL_SLOT_TEX && binding >= NVMTL_NBUF && binding < NVMTL_NBUF + NVMTL_NTEX) {
+        const uint32_t ti = binding - NVMTL_NBUF + 1;
+        if (ti > t->tex_hi[set]) t->tex_hi[set] = ti;
+    }
     return 0;
 }
 
@@ -4225,18 +4231,28 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
         dummy_addr = nvmtl_vk_buffer_address(&g_dummyBuf);
         if (dummy_addr) __atomic_store_n(&g_dummyAddr, dummy_addr, __ATOMIC_RELAXED);
     }
-    for (unsigned i = 0; i < NVMTL_NBUF; ++i) {
-        nvmtl_slot *s = t ? &t->s[which][i] : NULL;
-        addresses[i] = s && s->kind == NVMTL_SLOT_BUF ? s->address + s->off : dummy_addr;
+    uint64_t tmp[2 * NVMTL_NBUF + NVMTL_NTEX];
+    const unsigned b_hi = (t && t->buf_hi[which] <= NVMTL_NBUF) ? t->buf_hi[which] : (t ? NVMTL_NBUF : 0);
+    for (unsigned i = 0; i < b_hi; ++i) {
+        const nvmtl_slot *s = &t->s[which][i];
+        tmp[i] = s->kind == NVMTL_SLOT_BUF ? s->address + s->off : dummy_addr;
     }
+    for (unsigned i = b_hi; i < NVMTL_NBUF; ++i) tmp[i] = dummy_addr;
     uint64_t self = page->address ? page->address : (page->address = nvmtl_vk_buffer_address(&page->buffer));
     if (!self) nvlog("address table: page has no device address - array_ref<void> arguments will read 0");
     else self += slot * NVMTL_TABLE_BYTES;
-    for (unsigned i = 0; i < NVMTL_NBUF; ++i) addresses[NVMTL_NBUF + i] = self ? self + i * sizeof(uint64_t) : 0;
-    for (unsigned i = 0; i < NVMTL_NTEX; ++i) {
-        const nvmtl_slot *s = t ? &t->s[which][NVMTL_NBUF + i] : NULL;
-        addresses[2 * NVMTL_NBUF + i] = (s && s->kind == NVMTL_SLOT_TEX && s->h) ? (uint64_t)s->size : 0;
+    if (self) {
+        for (unsigned i = 0; i < NVMTL_NBUF; ++i) tmp[NVMTL_NBUF + i] = self + i * sizeof(uint64_t);
+    } else {
+        memset(&tmp[NVMTL_NBUF], 0, NVMTL_NBUF * sizeof(uint64_t));
     }
+    const unsigned t_hi = (t && t->tex_hi[which] <= NVMTL_NTEX) ? t->tex_hi[which] : (t ? NVMTL_NTEX : 0);
+    for (unsigned i = 0; i < t_hi; ++i) {
+        const nvmtl_slot *s = &t->s[which][NVMTL_NBUF + i];
+        tmp[2 * NVMTL_NBUF + i] = (s->kind == NVMTL_SLOT_TEX && s->h) ? (uint64_t)s->size : 0;
+    }
+    if (t_hi < NVMTL_NTEX) memset(&tmp[2 * NVMTL_NBUF + t_hi], 0, (NVMTL_NTEX - t_hi) * sizeof(uint64_t));
+    memcpy(addresses, tmp, sizeof tmp);
     *out = (VkDescriptorBufferInfo){ page->buffer.buf, slot * NVMTL_TABLE_BYTES, NVMTL_TABLE_BYTES };
     c->address_count++;
     return 0;

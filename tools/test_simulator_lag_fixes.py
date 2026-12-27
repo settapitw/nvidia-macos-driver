@@ -60,6 +60,7 @@ C_HARNESS = r'''
 #include "nvmtl_busy_wait_policy.h"
 #include "nvmtl_game_priority.h"
 #include "nvmtl_import_cache.h"
+#include "nvmtl_mem.h"
 #include "nvrm_caller_policy.h"
 
 static int fails = 0;
@@ -221,6 +222,40 @@ int main(void)
         nvmtl_compositor_priority_apply("backboardd", 0, NULL) == 0 &&
         getenv("NVRM_TSG_Q0_HIGH") == NULL);
 
+    /* --- O(1) hash indexes in nvmtl_mem.h (nvmtl_mm_by_mem / nvmtl_mb_find) --- */
+    {
+        nvmtl_mm_state *mm = calloc(1, sizeof *mm);
+        nvmtl_mb_state *mb = calloc(1, sizeof *mb);
+        for (uintptr_t i = 1; i <= 5000; i++) {
+            nvmtl_mm_add(mm, (const void *)(0x100000 + i * 16), 0x200000000ull + i * 4096, 4096, 0, "test", i);
+        }
+        nvmtl_mm_entry *m1 = nvmtl_mm_by_mem(mm, (const void *)(0x100000 + 1 * 16));
+        nvmtl_mm_entry *m5000 = nvmtl_mm_by_mem(mm, (const void *)(0x100000 + 5000 * 16));
+        nvmtl_mm_entry *mmiss = nvmtl_mm_by_mem(mm, (const void *)0xdeadbeef);
+        nvmtl_mm_add(mm, (const void *)(0x100000 + 1 * 16), 0x900000000ull, 8192, 0, "reused", 5001);
+        nvmtl_mm_entry *m1_new = nvmtl_mm_by_mem(mm, (const void *)(0x100000 + 1 * 16));
+        nvmtl_mm_died(mm, (const void *)(0x100000 + 5000 * 16), 5002);
+        arm("nvmtl_mm_by_mem resolves oldest, newest, reused, died, and missing handles via hash index",
+            m1 && m1->seq == 1 && m5000 && m5000->died == 5002 && mmiss == NULL &&
+            m1_new && m1_new->base == 0x900000000ull && m1_new->seq == 5001);
+
+        /* Wrap past NVMTL_MB_N (4096) entries in the ring */
+        for (uintptr_t i = 1; i <= NVMTL_MB_N + 100; i++) {
+            nvmtl_mb_note(mb, (const void *)(0x200000 + i * 16), (const void *)0xaa, (uint64_t)i * 64);
+        }
+        const void *om = NULL; uint64_t oo = 0;
+        int expired_old = nvmtl_mb_find(mb, (const void *)(0x200000 + 50 * 16), &om, &oo);
+        int hit_edge = nvmtl_mb_find(mb, (const void *)(0x200000 + 101 * 16), &om, &oo) && oo == 101 * 64;
+        int hit_newest = nvmtl_mb_find(mb, (const void *)(0x200000 + (NVMTL_MB_N + 100) * 16), &om, &oo) && oo == (NVMTL_MB_N + 100) * 64;
+        int miss_never = nvmtl_mb_find(mb, (const void *)0xbadc0de, &om, &oo);
+        /* Re-note same image handle -> newest offset wins */
+        nvmtl_mb_note(mb, (const void *)(0x200000 + (NVMTL_MB_N + 100) * 16), (const void *)0xbb, 777);
+        int hit_rebind = nvmtl_mb_find(mb, (const void *)(0x200000 + (NVMTL_MB_N + 100) * 16), &om, &oo) && om == (const void *)0xbb && oo == 777;
+        arm("nvmtl_mb_find ring hash expires wrapped entries, finds live/rebound entries, and misses unknown",
+            expired_old == 0 && hit_edge && hit_newest && miss_never == 0 && hit_rebind);
+        free(mm->e); free(mm); free(mb);
+    }
+
     /* --- RS_ACCESS_NICE / RS_ACCESS_PERFMON privilege separation --- */
     arm("os_check_access: root (uid 0) gets PERFMON and NICE, refused unknown",
         sim_os_check_access(1, 0) == 1 &&
@@ -240,7 +275,7 @@ int main(void)
 '''
 
 c_ok = compile_and_run_c(C_HARNESS, [ROOT / 'plugin', ROOT / 'kexts/NVRM'])
-check('Compiled C harness for busy-wait, import cache, compositor priority, and privilege checks passed', c_ok)
+check('Compiled C harness for busy-wait, import cache, mem/bind hash, compositor priority, and privilege checks passed', c_ok)
 
 # ---------------------------------------------------------------------------
 # 2. Source-wiring checks
@@ -301,6 +336,9 @@ finish_fn = evt_m.split('- (void)nvmtlFinishExecution:')[1].split('\n}\n')[0]
 check('NVMTLEventSync.m clears _surfSyncedInCb on command-buffer completion',
       '[_surfSyncedInCb removeAllObjects]; _surfSyncedInCb = nil;' in finish_fn)
 
+check('NVMTLEventSync.m gives nvmtl.execution QOS_CLASS_USER_INTERACTIVE',
+      'dispatch_queue_create("nvmtl.execution", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0))' in evt_m)
+
 # WindowServer GPU priority & address snapshot caching in nvmtl_vk.c
 init_seg = vk_c.split('static int nvmtl_vk_initialize(void)')[1].split('DEVICE_FNS(LOAD_D)')[0]
 prio_idx = init_seg.find('nvmtl_compositor_priority_apply(getprogname(), g_live_pre.pinned, getenv("NVMTL_WS_GPU_PRIORITY"))')
@@ -309,9 +347,10 @@ check('nvmtl_vk.c applies WindowServer compositor priority before vkCreateDevice
       0 <= prio_idx < dev_idx)
 
 snap_fn = vk_c.split('static int nvmtl_address_snapshot(')[1].split('\n}\n')[0]
-check('nvmtl_address_snapshot caches dummy buffer address and page device address',
+check('nvmtl_address_snapshot caches addresses and stages table on stack with buf_hi/tex_hi',
       'g_dummyAddr' in snap_fn and 'page->address' in snap_fn
-      and 'addresses[i] = s && s->kind == NVMTL_SLOT_BUF ? s->address + s->off : dummy_addr;' in snap_fn)
+      and 't->buf_hi[which]' in snap_fn and 't->tex_hi[which]' in snap_fn
+      and 'memcpy(addresses, tmp, sizeof tmp);' in snap_fn)
 
 # Kernel RS_ACCESS_NICE wiring
 acc_fn = osx2.split('NvBool NV_API_CALL os_check_access(RsAccessRight accessRight)')[1].split('\n}\n')[0]
