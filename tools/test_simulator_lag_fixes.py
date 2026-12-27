@@ -59,6 +59,7 @@ C_HARNESS = r'''
 #include <string.h>
 #include "nvmtl_busy_wait_policy.h"
 #include "nvmtl_game_priority.h"
+#include "nvmtl_import_cache.h"
 #include "nvrm_caller_policy.h"
 
 static int fails = 0;
@@ -81,9 +82,9 @@ static int sim_os_check_access(int right, uint32_t uid)
 int main(void)
 {
     /* --- Busy-wait budget --- */
-    arm("WindowServer default busy-wait budget is 1.5 ms",
+    arm("WindowServer default busy-wait budget is 300 us",
         nvmtl_busy_wait_budget_ns(1, NULL) == NVMTL_BUSY_WAIT_WS_NS &&
-        NVMTL_BUSY_WAIT_WS_NS == 1500000ull);
+        NVMTL_BUSY_WAIT_WS_NS == 300000ull);
     arm("Ordinary app default busy-wait budget is 10 ms",
         nvmtl_busy_wait_budget_ns(0, NULL) == NVMTL_BUSY_WAIT_APP_NS &&
         NVMTL_BUSY_WAIT_APP_NS == 10000000ull);
@@ -148,7 +149,7 @@ int main(void)
         uint64_t now = t0 + (uint64_t)f * frame_ns;
         /* Old behavior: unconditional 10 ms wait every frame */
         total_wait_old_ns += NVMTL_BUSY_WAIT_APP_NS;
-        /* New behavior: bounded 1.5 ms wait + 100 ms cooldown */
+        /* New behavior: bounded 300 us wait + 100 ms cooldown */
         if (nvmtl_busy_cooldown_active(&cd, 777, 0, 4242, now)) {
             skipped_frames++;
         } else {
@@ -156,10 +157,40 @@ int main(void)
             nvmtl_busy_cooldown_note_timeout(&cd, 777, 0, 4242, now + ws_budget);
         }
     }
-    arm("180 Hz Simulator loop: new policy skips >90% of frames and keeps total wait <= 15 ms",
-        skipped_frames >= 110 && total_wait_new_ns <= 15000000ull);
+    arm("180 Hz Simulator loop: new policy skips >90% of frames and keeps total wait <= 3 ms",
+        skipped_frames >= 110 && total_wait_new_ns <= 3000000ull);
     arm("Negative control: old 10 ms unconditional wait exceeds entire 667 ms window (1200 ms stall)",
         total_wait_old_ns == 1200000000ull && total_wait_old_ns > 120ull * frame_ns);
+
+    /* Multi-surface 180 Hz frame cap (e.g. Simulator host + backboardd + SpringBoard + Metal view) */
+    memset(&cd, 0, sizeof cd);
+    uint64_t frame_waited = 0;
+    uint64_t t_now = t0;
+    for (uint32_t s = 100; s < 104; s++) {
+        uint64_t rem = nvmtl_busy_ws_remaining_ns(&cd, ws_budget, t_now);
+        if (rem) {
+            uint64_t waited = rem < 120000ull ? rem : 120000ull; /* 120 us each */
+            t_now += waited;
+            frame_waited += waited;
+            nvmtl_busy_ws_account_wait(&cd, waited, t_now);
+        }
+    }
+    arm("Multi-surface single frame: 4 concurrent busy surfaces capped at 300 us total",
+        frame_waited == ws_budget && nvmtl_busy_ws_remaining_ns(&cd, ws_budget, t_now) == 0);
+    arm("Next 5 ms frame window restores full 300 us WindowServer budget",
+        nvmtl_busy_ws_remaining_ns(&cd, ws_budget, t0 + NVMTL_BUSY_WS_WINDOW_NS) == ws_budget);
+
+    /* --- Family VRAM import cache process default --- */
+    arm("Import cache enabled by default in WindowServer, opt-out with 0",
+        nvmtl_ic_enabled_for_process("WindowServer", NULL) == 1 &&
+        nvmtl_ic_enabled_for_process("WindowServer", "") == 1 &&
+        nvmtl_ic_enabled_for_process("WindowServer", "1") == 1 &&
+        nvmtl_ic_enabled_for_process("WindowServer", "0") == 0);
+    arm("Import cache stays opt-in for non-WindowServer processes",
+        nvmtl_ic_enabled_for_process("Simulator", NULL) == 0 &&
+        nvmtl_ic_enabled_for_process("backboardd", NULL) == 0 &&
+        nvmtl_ic_enabled_for_process(NULL, NULL) == 0 &&
+        nvmtl_ic_enabled_for_process("Simulator", "1") == 1);
 
     /* --- Compositor GPU priority --- */
     arm("Compositor priority applies to WindowServer when unpinned",
@@ -209,7 +240,7 @@ int main(void)
 '''
 
 c_ok = compile_and_run_c(C_HARNESS, [ROOT / 'plugin', ROOT / 'kexts/NVRM'])
-check('Compiled C harness for busy-wait, compositor priority, and privilege checks passed', c_ok)
+check('Compiled C harness for busy-wait, import cache, compositor priority, and privilege checks passed', c_ok)
 
 # ---------------------------------------------------------------------------
 # 2. Source-wiring checks
@@ -227,6 +258,10 @@ inc_pol = dev_m.find('#include "nvmtl_busy_wait_policy.h"')
 check('NVMTLDevice.m includes <os/lock.h> before nvmtl_busy_wait_policy.h',
       0 <= inc_lock < inc_pol)
 
+vram_tag_seg = dev_m[dev_m.index('nvmtl_vram_tag_key_get('):inc_lock]
+check('NVMTLDevice.m uses static CFSTR VRAM tag keys for planes 0..3',
+      'CFSTR("NVMTLVramAt:p0")' in vram_tag_seg and 'nvmtl_vram_tag_key_get(' in vram_tag_seg)
+
 busy_seg = dev_m[inc_pol:dev_m.index('// Shared family-VRAM imports', inc_pol)]
 check('NVMTLDevice.m uses static CFSTR busy keys for planes 0..3',
       'CFSTR("NVMTLBusyAt:p0")' in busy_seg and 'nvmtl_busy_key_get(' in busy_seg)
@@ -240,6 +275,11 @@ check('NVMTLDevice.m wires bounded budget, frame cap, and cooldown with unfair l
           'nvmtl_busy_cooldown_clear(',
           'os_unfair_lock_lock(&g_busy_cd_lock)',
       )))
+
+ic_seg = dev_m[dev_m.index('// Shared family-VRAM imports', inc_pol):dev_m.index('static int nvmtl_surface_image_create(', inc_pol)]
+check('NVMTLDevice.m enables import cache via nvmtl_ic_enabled_for_process and rate-limits expiry',
+      'nvmtl_ic_enabled_for_process(getprogname(), e)' in ic_seg
+      and 'g_ic_last_expire_ns' in ic_seg)
 
 # Per-CB nvmtlSurfaceIn deduplication wiring
 check('NVMTLObjects.h declares _surfSyncedInCb on NVMTLCommandBuffer',
@@ -261,13 +301,19 @@ finish_fn = evt_m.split('- (void)nvmtlFinishExecution:')[1].split('\n}\n')[0]
 check('NVMTLEventSync.m clears _surfSyncedInCb on command-buffer completion',
       '[_surfSyncedInCb removeAllObjects]; _surfSyncedInCb = nil;' in finish_fn)
 
-# WindowServer GPU priority & kernel RS_ACCESS_NICE wiring
+# WindowServer GPU priority & address snapshot caching in nvmtl_vk.c
 init_seg = vk_c.split('static int nvmtl_vk_initialize(void)')[1].split('DEVICE_FNS(LOAD_D)')[0]
 prio_idx = init_seg.find('nvmtl_compositor_priority_apply(getprogname(), g_live_pre.pinned, getenv("NVMTL_WS_GPU_PRIORITY"))')
 dev_idx = init_seg.find('VKCK(pvkCreateDevice(')
 check('nvmtl_vk.c applies WindowServer compositor priority before vkCreateDevice',
       0 <= prio_idx < dev_idx)
 
+snap_fn = vk_c.split('static int nvmtl_address_snapshot(')[1].split('\n}\n')[0]
+check('nvmtl_address_snapshot caches dummy buffer address and page device address',
+      'g_dummyAddr' in snap_fn and 'page->address' in snap_fn
+      and 'addresses[i] = s && s->kind == NVMTL_SLOT_BUF ? s->address + s->off : dummy_addr;' in snap_fn)
+
+# Kernel RS_ACCESS_NICE wiring
 acc_fn = osx2.split('NvBool NV_API_CALL os_check_access(RsAccessRight accessRight)')[1].split('\n}\n')[0]
 check('os-xnu2.cpp keeps RS_ACCESS_PERFMON root-only and grants RS_ACCESS_NICE to root + WindowServer',
       'if (accessRight == RS_ACCESS_PERFMON) return os_is_administrator();' in acc_fn

@@ -86,4 +86,12 @@ static inline int nvmtl_ic_expire(nvmtl_ic *c, uint64_t now, uint64_t idle_ns, i
     }
     return n;
 }
+/* WindowServer wraps the same IOSurfaces on every frame (hundreds of RM import/unmap cycles per second under
+   CoreAnimation and concurrent clients like Xcode Simulator). Enable the import cache by default in WindowServer
+   unless NVMTL_SURF_IMPORT_CACHE=0; other processes keep opt-in (NVMTL_SURF_IMPORT_CACHE=1). */
+static inline int nvmtl_ic_enabled_for_process(const char *progname, const char *env_val)
+{
+    if (env_val && *env_val) return env_val[0] == '1';
+    return progname && !strcmp(progname, "WindowServer");
+}
 #endif

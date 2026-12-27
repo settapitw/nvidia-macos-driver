@@ -1507,10 +1507,18 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
 typedef struct { uint32_t magic, seed, gen; } nvmtl_vram_tag;
 #define NVMTL_VRAM_MAGIC 0x564d5634u
 static unsigned long long g_surf_vram, g_surf_private, g_surfin_skip, g_surfin_copy;
-static CFStringRef nvmtl_vram_tag_key(NSUInteger plane) { return CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLVramAt:p%lu"), (unsigned long)plane); }
+static CFStringRef nvmtl_vram_tag_key_get(NSUInteger plane, int *owned)
+{
+    static CFStringRef const kFixed[4] = { CFSTR("NVMTLVramAt:p0"), CFSTR("NVMTLVramAt:p1"), CFSTR("NVMTLVramAt:p2"), CFSTR("NVMTLVramAt:p3") };
+    if (plane < 4) { *owned = 0; return kFixed[plane]; }
+    *owned = 1;
+    return CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLVramAt:p%lu"), (unsigned long)plane);
+}
 static int nvmtl_vram_tag_current(IOSurfaceRef surf, NSUInteger plane, uint32_t seed)
 {
-    CFStringRef k = nvmtl_vram_tag_key(plane); CFTypeRef v = IOSurfaceCopyValue(surf, k); CFRelease(k);
+    int owned = 0; CFStringRef k = nvmtl_vram_tag_key_get(plane, &owned);
+    CFTypeRef v = IOSurfaceCopyValue(surf, k);
+    if (owned) CFRelease(k);
     nvmtl_vram_tag t = { 0, 0, 0 };
     int ok = v && CFGetTypeID(v) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)v) == (CFIndex)sizeof t;
     if (ok) memcpy(&t, CFDataGetBytePtr((CFDataRef)v), sizeof t);
@@ -1519,7 +1527,9 @@ static int nvmtl_vram_tag_current(IOSurfaceRef surf, NSUInteger plane, uint32_t 
 }
 static uint32_t nvmtl_vram_gen(IOSurfaceRef surf, NSUInteger plane)
 {
-    CFStringRef k = nvmtl_vram_tag_key(plane); CFTypeRef v = IOSurfaceCopyValue(surf, k); CFRelease(k);
+    int owned = 0; CFStringRef k = nvmtl_vram_tag_key_get(plane, &owned);
+    CFTypeRef v = IOSurfaceCopyValue(surf, k);
+    if (owned) CFRelease(k);
     nvmtl_vram_tag t = { 0, 0, 0 };
     if (v && CFGetTypeID(v) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)v) == (CFIndex)sizeof t) memcpy(&t, CFDataGetBytePtr((CFDataRef)v), sizeof t);
     if (v) CFRelease(v);
@@ -1528,8 +1538,11 @@ static uint32_t nvmtl_vram_gen(IOSurfaceRef surf, NSUInteger plane)
 static void nvmtl_vram_tag_write(IOSurfaceRef surf, NSUInteger plane, uint32_t seed, uint32_t gen)
 {
     nvmtl_vram_tag t = { NVMTL_VRAM_MAGIC, seed, gen };
-    CFDataRef dd = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_vram_tag_key(plane);
-    IOSurfaceSetValue(surf, k, dd); CFRelease(k); CFRelease(dd);
+    CFDataRef dd = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t);
+    int owned = 0; CFStringRef k = nvmtl_vram_tag_key_get(plane, &owned);
+    IOSurfaceSetValue(surf, k, dd);
+    if (owned) CFRelease(k);
+    CFRelease(dd);
 }
 static uint32_t nvmtl_vram_tag_bump(IOSurfaceRef surf, NSUInteger plane, uint32_t seed)
 {
@@ -1538,15 +1551,18 @@ static uint32_t nvmtl_vram_tag_bump(IOSurfaceRef surf, NSUInteger plane, uint32_
 static void nvmtl_vram_tag_set(IOSurfaceRef surf, NSUInteger plane, uint32_t seed)
 {
     nvmtl_vram_tag t = { NVMTL_VRAM_MAGIC, seed, nvmtl_vram_gen(surf, plane) };
-    CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_vram_tag_key(plane);
-    IOSurfaceSetValue(surf, k, d); CFRelease(k); CFRelease(d);
+    CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t);
+    int owned = 0; CFStringRef k = nvmtl_vram_tag_key_get(plane, &owned);
+    IOSurfaceSetValue(surf, k, d);
+    if (owned) CFRelease(k);
+    CFRelease(d);
 }
 #include <os/lock.h>
 #include "nvmtl_busy_wait_policy.h"
 typedef struct { uint32_t magic, done; uint64_t stamp_ns, seq; int32_t pid; uint32_t pad; } nvmtl_busy_tag;
 #define NVMTL_BUSY_MAGIC 0x4255535au
 #define NVMTL_BUSY_STALE_NS (100ull * 1000 * 1000)
-#define NVMTL_BUSY_POLL_US 100
+#define NVMTL_BUSY_POLL_US 50
 static CFStringRef nvmtl_busy_key_get(NSUInteger plane, int *owned)
 {
     static CFStringRef const kFixed[4] = { CFSTR("NVMTLBusyAt:p0"), CFSTR("NVMTLBusyAt:p1"), CFSTR("NVMTLBusyAt:p2"), CFSTR("NVMTLBusyAt:p3") };
@@ -1641,15 +1657,16 @@ static void nvmtl_busy_wait(IOSurfaceRef surf, NSUInteger plane)
         }
     }
 }
-// Shared family-VRAM imports (nvmtl_import_cache.h). OFF unless NVMTL_SURF_IMPORT_CACHE=1: it is proven by
-// tools/test_import_cache.c, but its effect on screen capture has to be measured on a card before it is the default.
+// Shared family-VRAM imports (nvmtl_import_cache.h). Default ON in WindowServer (NVMTL_SURF_IMPORT_CACHE=0 disables)
+// to avoid hundreds of per-frame RM import/unmap ioctls on ws_main_thread; opt-in (NVMTL_SURF_IMPORT_CACHE=1) elsewhere.
 // NVMTL_SURF_IMPORT_CACHE_IDLE_MS (default 2000) is how long an import outlives its last wrapper; surfaces larger than
-// NVMTL_SURF_IMPORT_CACHE_MAX_MB (default 64, 16 below 8 GB of VRAM) are imported per wrapper as without the cache.
+// NVMTL_SURF_IMPORT_CACHE_MAX_MB (default 64, 32 below 8 GB of VRAM) are imported per wrapper as without the cache.
 #include "nvmtl_import_cache.h"
 #include <os/lock.h>
 _Static_assert(sizeof(nvk_buffer) <= NVMTL_IC_PAYLOAD, "an import cache slot must hold a whole nvk_buffer");
 static nvmtl_ic g_ic;
 static os_unfair_lock g_ic_lock = OS_UNFAIR_LOCK_INIT;
+static uint64_t g_ic_last_expire_ns;
 static uint64_t nvmtl_ic_env_u64(const char *name, uint64_t def)
 {
     const char *e = getenv(name); if (!e || !*e) return def;
@@ -1658,7 +1675,7 @@ static uint64_t nvmtl_ic_env_u64(const char *name, uint64_t def)
 static int nvmtl_ic_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_SURF_IMPORT_CACHE"); on = e && e[0] == '1';
+    if (on < 0) { const char *e = getenv("NVMTL_SURF_IMPORT_CACHE"); on = nvmtl_ic_enabled_for_process(getprogname(), e);
                   nvlog("family VRAM import cache %s (NVMTL_SURF_IMPORT_CACHE=%s)", on ? "on" : "off", e ?: "unset"); }
     return on;
 }
@@ -1666,7 +1683,7 @@ static uint64_t nvmtl_ic_idle_ns(void) { static uint64_t v; static dispatch_once
 static uint64_t nvmtl_ic_max_bytes(void)
 {
     static uint64_t v; static dispatch_once_t o;
-    dispatch_once(&o, ^{ v = nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_MAX_MB", nvmtl_vk_vram_bytes() >= (8ull << 30) ? 64 : 16) << 20; });
+    dispatch_once(&o, ^{ v = nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_MAX_MB", nvmtl_vk_vram_bytes() >= (8ull << 30) ? 64 : 32) << 20; });
     return v;
 }
 // The cookie an import stores in its surface; a surface id that is reused after the surface is freed carries none.
@@ -1690,8 +1707,14 @@ static void nvmtl_ic_destroy_all(unsigned char (*gone)[NVMTL_IC_PAYLOAD], int n)
 static void nvmtl_ic_expire_now(void)
 {
     unsigned char gone[NVMTL_IC_SLOTS][NVMTL_IC_PAYLOAD];
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     os_unfair_lock_lock(&g_ic_lock);
-    const int n = nvmtl_ic_expire(&g_ic, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), nvmtl_ic_idle_ns(), 0, gone, NVMTL_IC_SLOTS);
+    if (g_ic_last_expire_ns && now >= g_ic_last_expire_ns && now - g_ic_last_expire_ns < 250000000ull) {
+        os_unfair_lock_unlock(&g_ic_lock);
+        return;
+    }
+    g_ic_last_expire_ns = now;
+    const int n = nvmtl_ic_expire(&g_ic, now, nvmtl_ic_idle_ns(), 0, gone, NVMTL_IC_SLOTS);
     os_unfair_lock_unlock(&g_ic_lock);
     nvmtl_ic_destroy_all(gone, n);
 }

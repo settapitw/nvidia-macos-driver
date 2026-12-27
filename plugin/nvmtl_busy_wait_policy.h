@@ -22,7 +22,7 @@
 #include <stdlib.h>
 
 #define NVMTL_BUSY_WAIT_APP_NS     (10ull * 1000 * 1000)   /* 10 ms for ordinary processes */
-#define NVMTL_BUSY_WAIT_WS_NS      (1500ull * 1000)        /* 1.5 ms for WindowServer */
+#define NVMTL_BUSY_WAIT_WS_NS      (300ull * 1000)         /* 0.3 ms for WindowServer */
 #define NVMTL_BUSY_WAIT_MAX_US     100000ul                /* 100 ms upper bound for env override */
 #define NVMTL_BUSY_COOLDOWN_NS     (100ull * 1000 * 1000)  /* 100 ms skip window for continuously-busy surfaces */
 #define NVMTL_BUSY_WS_WINDOW_NS    (5ull * 1000 * 1000)    /* 5 ms (~one 180 Hz frame) cap window across all surfaces */
