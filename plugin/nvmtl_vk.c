@@ -11450,26 +11450,33 @@ static int private_pool_buffer_create(size_t size, nvk_buffer *out)
     g_buf_made++;
     return 0;
 }
-/* NVMTL_IMAGE_POOL=1: ordinary optimal colour images of up to NVMTL_POOL_MAX bytes share VRAM blocks of their own, the
-   same way. External, linear, placed and dedicated images keep their paths. Returns -1 when the image is to be bound the
-   usual way. */
+/* NVMTL_IMAGE_POOL=1: ordinary optimal colour images share VRAM blocks of their own, the same way. WindowServer
+   allows up to 24 MiB per image (inside 32 MiB blocks) so live-resized windows and 1080p RGBA16Float backdrop/blur
+   surfaces do not fall out of the pool into per-frame vkAllocateMemory kernel ioctls. External, linear, placed and
+   dedicated images keep their paths. Returns -1 when the image is to be bound the usual way. */
+#define NVMTL_WS_IMG_POOL_MAX (24u << 20)
 static int image_pool_bind(nvk_image *out)
 {
     static int on = -1;
+    static int is_ws = -1;
     if (on < 0) {
         const char *e = getenv("NVMTL_IMAGE_POOL");
+        const char *pn = getprogname();
+        is_ws = pn && !strcmp(pn, "WindowServer");
         if (e && e[0]) on = e[0] != '0';
-        else { const char *pn = getprogname(); on = pn && !strcmp(pn, "WindowServer"); }
+        else on = is_ws;
         if (on) nvlog("vk: optimal images of up to %u KB share %u MiB VRAM blocks (NVMTL_IMAGE_POOL=%s)",
-                      NVMTL_POOL_MAX >> 10, NVMTL_POOL_BLOCK >> 20, e ?: "default(WindowServer)");
+                      (unsigned)((is_ws ? NVMTL_WS_IMG_POOL_MAX : NVMTL_POOL_MAX) >> 10),
+                      NVMTL_POOL_BLOCK >> 20, e ?: "default(WindowServer)");
     }
     if (!on) return -1;
+    const size_t max_bytes = is_ws ? NVMTL_WS_IMG_POOL_MAX : NVMTL_POOL_MAX;
     VkMemoryDedicatedRequirements dedicated = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
     VkMemoryRequirements2 requirements = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated };
     VkImageMemoryRequirementsInfo2 info = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, (VkImage)out->img };
     pvkGetImageMemoryRequirements2(g_dev, &info, &requirements);
     const VkMemoryRequirements *mr = &requirements.memoryRequirements;
-    if (dedicated.requiresDedicatedAllocation || mr->size > NVMTL_POOL_MAX) return -1;
+    if (dedicated.requiresDedicatedAllocation || mr->size > max_bytes) return -1;
     const size_t alignment = mr->alignment ? (size_t)mr->alignment : 1;
     if (mr->size > SIZE_MAX - (alignment - 1) || (size_t)mr->size + alignment - 1 > NVMTL_POOL_BLOCK) return -1;
     const size_t reserved = (size_t)mr->size + alignment - 1; size_t off = 0;

@@ -415,8 +415,10 @@ check('NVMTLDevice.m wires optimal texture recycle park into newTextureWithDescr
 check('NVMTLObjects.m parks eligible optimal textures on dealloc before nvmtl_vk_image_destroy',
       'nvmtl_otc_put_image(&_i, &_okey);' in obj_m)
 img_pool_fn = vk_c.split('static int image_pool_bind(nvk_image *out)')[1].split('\n}\n')[0]
-check('nvmtl_vk.c defaults NVMTL_IMAGE_POOL on for WindowServer with NVMTL_IMAGE_POOL=0 opt-out',
-      '!strcmp(pn, "WindowServer")' in img_pool_fn and "e[0] != '0'" in img_pool_fn)
+check('nvmtl_vk.c defaults NVMTL_IMAGE_POOL on for WindowServer with 24 MiB cap and NVMTL_IMAGE_POOL=0 opt-out',
+      '!strcmp(pn, "WindowServer")' in img_pool_fn and "e[0] != '0'" in img_pool_fn
+      and 'NVMTL_WS_IMG_POOL_MAX' in img_pool_fn and 'mr->size > max_bytes' in img_pool_fn
+      and '#define NVMTL_WS_IMG_POOL_MAX (24u << 20)' in vk_c)
 
 # Global descriptor set recycle pool wiring
 vk_h = (ROOT / 'plugin/nvmtl_vk.h').read_text()
@@ -429,7 +431,7 @@ check('nvmtl_vk.c recycles eligible descriptor sets on retire only when keep > 0
       and 'nvmtl_desc_free_refs_locked(c->sets, c->nsets, keep > 0);' in retire_fn
       and 'g_desc_free[gl][--g_desc_nfree[gl]]' in vk_c)
 
-# Direct ivars in NVMTLEmbedded.m + NVMTLResSet 64-slot hash cache
+# Direct ivars in NVMTLEmbedded.m + NVMTLResSet 64-slot hash cache + encoder _lastRetainedPs
 emb_m = (ROOT / 'plugin/NVMTLEmbedded.m').read_text()
 check('NVMTLEmbedded.m caches static samplers and embedded plan on NVMTLFunction ivars without objc_getAssociatedObject',
       'objc_getAssociatedObject' not in emb_m
@@ -437,9 +439,12 @@ check('NVMTLEmbedded.m caches static samplers and embedded plan on NVMTLFunction
       and 'fn->_embeddedPlanReady' in emb_m
       and 'fn->_staticKeepMask' in emb_m
       and 'fn->_embeddedKeepMask' in emb_m)
-check('NVMTLObjects.h/m use 64-slot O(1) direct-mapped cache in NVMTLResSet and cached stage functions',
+check('NVMTLObjects.h/m use 64-slot O(1) direct-mapped cache in NVMTLResSet, cached stage functions, and _lastRetainedPs',
       'const void *_mru[64];' in obj_h
+      and 'NVMTLRenderPipelineState *_lastRetainedPs;' in obj_h
       and 'nvmtl_resset_slot(' in obj_m
+      and 'if (selected != _lastRetainedPs)' in obj_m
+      and 'if (p != _lastRetainedPs)' in obj_m
       and '_ps->_descVert' in obj_m and '_ps->_descFrag' in obj_m)
 
 # Kernel NVRM event wakeup elision and os_map_kernel_space chat gating

@@ -4186,7 +4186,11 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         selected=[self nvmtlSamplerPipeline];
         if (!selected) return NO;
     }
-    if(!_cb->_resources)_cb->_resources=[NVMTLResSet new];[_cb->_resources addObject:selected];
+    if (selected != _lastRetainedPs) {
+        if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
+        [_cb->_resources addObject:selected];
+        _lastRetainedPs = selected;
+    }
     if (selected->_p.fetch_copy && _begun && ![self nvmtlFetchCopy:&selected->_p]) return NO;
     nvmtl_vk_cmd_bind_pipeline(&_cb->_c,&selected->_p);
     nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   _ps->_descVert ?: (NVMTLFunction *)_ps->_descriptor.vertexFunction,   _vbufAt, _vbufOff);
@@ -4466,7 +4470,7 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
     }
     if (_begun && p->_p.fetch_mask && nvmtl_hz_mode()) [self nvmtlHzForceFull];
     _ps = p;
-    nvmtl_retain_resource(_cb, p);
+    if (p != _lastRetainedPs) { nvmtl_retain_resource(_cb, p); _lastRetainedPs = p; }
     if (nvmtl_hz_mode()) nvmtl_hz_render_writes(_cb, p);
     if (!_begun) {
         if (_refused) return;
