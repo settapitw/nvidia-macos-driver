@@ -178,6 +178,7 @@ printf '%s\n' "$NMOUT" | python3 -I "$HERE/build/check_nvk_imports.py" --ceiling
 IMPORT_RC=("${PIPESTATUS[@]}")
 [ "${IMPORT_RC[1]}" = 0 ] || exit "${IMPORT_RC[1]}"
 cp "$D" "$OUT/libvulkan_nouveau.dylib"; strip -S "$OUT/libvulkan_nouveau.dylib"
+python3 -I "$HERE/tools/strip_nvk_flat_weak_binds.py" "$OUT/libvulkan_nouveau.dylib"
 if [ "$NOUV" = 1 ]; then
   # libdrm is a weak dependency found beside NVK (@loader_path): the file goes next to the library, and the library must say so
   cp "$NVK_LIBDRM_BUILD/libdrm.2.dylib" "$OUT/libdrm.2.dylib"

@@ -523,6 +523,18 @@ static void nvmtl_nvencvt_register(bool decodersOnly)
         bool haveGen = nvmtl_gpu_profile_string(CFSTR("generation"), gen, sizeof gen);
         if (!nvmtl_nvencvt_selected(getenv("NVMTL_NVENCVT"), me, haveGen ? gen : NULL)) return;
         if (!strcmp(me, "WindowServer")) return;     // the codec registrars all stay out of it
+        if (!dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo") &&
+            !dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo")) {
+            nvlog("nvencvt: VideoToolbox is not loaded in %s - not registering", me);
+            return;
+        }
+        // Sandboxed Apple processes delegate decoding to VTDecoderXPCService (where libnvencvt registers decoders at load).
+        // On Ampere without NVENCVT_AMPERE_ENC, libnvencvt registers decoders only, so loading it in those processes is wasted work.
+        if (nvmtl_decode_is_delegated(me) &&
+            (decodersOnly || (haveGen && nvmtl_gen_is(gen, "Ampere") && !getenv("NVENCVT_AMPERE_ENC")))) {
+            nvlog("nvencvt: %s is a sandboxed Apple process - not registering decoder-only libnvencvt (delegates to VTDecoderXPCService)", me);
+            return;
+        }
         Dl_info di;
         if (!dladdr((const void *)nvmtl_nvencvt_register, &di) || !di.dli_fname) { nvlog("nvencvt: dladdr failed - not registering"); return; }
         char dir[1024], path[1200];
