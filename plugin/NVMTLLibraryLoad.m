@@ -2348,18 +2348,25 @@ static uint32_t nvmtl_gl_uniform_index(id function)
     NSString *expected = [fn->_stage isEqualToString:@"vertex"] ? @"vs_uniform_buffer"
         : [fn->_stage isEqualToString:@"fragment"] ? @"fs_uniform_buffer" : nil;
     if (!expected) return UINT32_MAX;
+    // Fast-path for non-OpenGL Metal shaders: avoid splitting and parsing the full AIR IR text when the
+    // Apple-GL uniform buffer argument name is not present anywhere in the module.
+    if ([fn->_air rangeOfString:expected].location == NSNotFound) {
+        objc_setAssociatedObject(fn, &kNVMTLGLUniformIndex, @(UINT32_MAX), OBJC_ASSOCIATION_RETAIN);
+        return UINT32_MAX;
+    }
     NSDictionary *names = nvmtl_air_names(fn);
     uint32_t found = UINT32_MAX;
     for (NSString *key in names[@"args"]) {
         if (![key hasPrefix:@"buffer:"] || ![names[@"args"][key] isEqual:expected]
             || ![names[@"access"][key] isEqual:@"read"]) continue;
         NSUInteger slot = [[key substringFromIndex:7] integerValue];
-        if (slot >= 32 || found != UINT32_MAX) return UINT32_MAX;
+        if (slot >= 32 || found != UINT32_MAX) { found = UINT32_MAX; break; }
         for (NSDictionary *binding in nvmtl_function_reflection(fn)[@"bindings"])
             if ([binding[@"kind"] isEqual:@"Buffer"] && [binding[@"metal_index"] unsignedIntegerValue] == slot
                 && [binding[@"address_space"] isEqual:@2] && [binding[@"access"] isEqual:@"ReadOnly"])
                 found = (uint32_t)slot;
     }
+    objc_setAssociatedObject(fn, &kNVMTLGLUniformIndex, @(found), OBJC_ASSOCIATION_RETAIN);
     return found;
 }
 static void nvmtl_gl_uniform_inherit(id function, id source)

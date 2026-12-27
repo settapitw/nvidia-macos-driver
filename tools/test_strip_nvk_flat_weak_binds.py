@@ -45,5 +45,14 @@ check(
     '/usr/bin/xattr -dr com.apple.quarantine "$GB/NVMTLDriver.bundle" "$GB/nvmtl"' in inst,
 )
 
+lib = (root / "plugin/NVMTLLibraryLoad.m").read_text()
+gl_fn = lib.split("static uint32_t nvmtl_gl_uniform_index")[1].split("\n}\n")[0]
+check(
+    "nvmtl_gl_uniform_index checks rangeOfString:expected before nvmtl_air_names and caches result",
+    "[fn->_air rangeOfString:expected].location == NSNotFound" in gl_fn
+    and gl_fn.index("rangeOfString:expected") < gl_fn.index("nvmtl_air_names(fn)")
+    and "objc_setAssociatedObject(fn, &kNVMTLGLUniformIndex" in gl_fn,
+)
+
 print(f"{fails} failed" if fails else "all passed")
 sys.exit(1 if fails else 0)
