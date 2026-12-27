@@ -1088,6 +1088,7 @@ static int nvmtl_vk_initialize(void)
 {
     if (g_state) return g_state == 1 ? 0 : -1;
     g_state = -1;
+    const uint64_t startup_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     if (!getenv("NVRM_FLUSH_TIMEOUT_MS")) {
         char budget[32]; snprintf(budget, sizeof budget, "%ld", nvmtl_gpu_wait_budget_ms());
         setenv("NVRM_FLUSH_TIMEOUT_MS", budget, 1);
@@ -1132,6 +1133,9 @@ static int nvmtl_vk_initialize(void)
        though RADV compiles them. GCN 1/2 have no 16-bit ALU and keep shaderFloat16 off: their half modules stay refused,
        which is what keeps ACO from compiling half arithmetic it cannot lower there. A value the user set wins. */
     if (nvmtl_vk_vendor() == 0x1002) setenv("radv_enable_float16_gfx8", "true", 0);
+    nvlog("vk startup: environment and cache setup %.1f ms",
+          (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - startup_ns) / 1e6);
+    uint64_t phase_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     g_lib = dlopen(NVMTL_ICD_LIB, RTLD_NOW | RTLD_LOCAL);
     if (g_lib) {
         pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vkGetInstanceProcAddr");
@@ -1165,12 +1169,18 @@ static int nvmtl_vk_initialize(void)
     }
     pvkCreateInstance = (PFN_vkCreateInstance)pvkGetInstanceProcAddr(NULL, "vkCreateInstance");
     if (!pvkCreateInstance) { nvlog("vk: no vkCreateInstance"); return -1; }
+    nvlog("vk startup: ICD load and entry-point setup %.1f ms",
+          (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - phase_ns) / 1e6);
 
+    phase_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "NVMTLDriver", 1, "NVMTL", 1, VK_API_VERSION_1_3 };
     VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, 0, NULL };
     VKCK(nvmtl_vkmsg_create_instance(&ici), "vkCreateInstance");
     nvmtl_vkmsg_arm();
     INSTANCE_FNS(LOAD_I)
+    nvlog("vk startup: instance creation and entry-point setup %.1f ms",
+          (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - phase_ns) / 1e6);
+    phase_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
 
     uint32_t n = 0; VkResult er = pvkEnumeratePhysicalDevices(g_inst, &n, NULL);
     if (er != VK_SUCCESS || !n) {
@@ -1530,7 +1540,12 @@ static int nvmtl_vk_initialize(void)
       if (gp.apply) nvlog("vk: Game Mode GPU priority: interleave HIGH, timeslice %lu us for this process", gp.timeslice_us);
       if (nvmtl_compositor_priority_apply(getprogname(), g_live_pre.pinned, getenv("NVMTL_WS_GPU_PRIORITY")))
         nvlog("vk: compositor GPU priority: interleave HIGH for WindowServer"); }
+    nvlog("vk startup: device discovery and capability setup %.1f ms",
+          (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - phase_ns) / 1e6);
+    phase_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     VKCK(pvkCreateDevice(g_pdev, &dci, NULL, &g_dev), "vkCreateDevice");
+    nvlog("vk startup: vkCreateDevice %.1f ms",
+          (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - phase_ns) / 1e6);
     nvmtl_live_start(g_live_pre.raise_sw, g_live_pre.lower_sw, g_live_pre.is_game, g_live_pre.pinned);
     DEVICE_FNS(LOAD_D)
     g_storage_raw_create_view = pvkCreateImageView; pvkCreateImageView = nvmtl_storage_CreateImageView;
@@ -1634,6 +1649,8 @@ static int nvmtl_vk_initialize(void)
     g_state = 1;
     nvlog("vk: UP in this Metal process — \"%s\" api %u.%u.%u, queue family %u", g_name,
           VK_VERSION_MAJOR(pp.apiVersion), VK_VERSION_MINOR(pp.apiVersion), VK_VERSION_PATCH(pp.apiVersion), g_qfam);
+    nvlog("vk startup: total %.1f ms",
+          (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - startup_ns) / 1e6);
     return 0;
 }
 static pthread_once_t g_vk_once = PTHREAD_ONCE_INIT;
