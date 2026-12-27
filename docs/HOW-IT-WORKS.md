@@ -65,8 +65,6 @@ rebuilds with `kmutil`. They are not injected by OpenCore: the display kexts lin
 implements Metal's device, queues, command buffers, encoders, resources, argument buffers, ray tracing and mesh
 pipelines on top of Vulkan (`nvmtl_vk.c`), with contract notes for Apple-specific behavior (sample positions, sampler
 descriptors, read-only metadata, physical bounds) in `plugin/nvmtl_*.h`.
-The `com.apple.systempreferences` app and its extensions keep NVIDIA Metal rendering, but skip process-local video codec
-registration because pane changes launch short-lived processes that do not need those codecs.
 
 **Shader translation** (`libnvmtl_translate.dylib`, `translator/`) converts Apple AIR, the bitcode Metal shaders compile
 to, into SPIR-V that NVK can compile. It is based on metal2vulkan (LGPL-3.0).

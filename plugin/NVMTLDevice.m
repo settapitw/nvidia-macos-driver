@@ -39,7 +39,6 @@
 #include "nvmtl_claims.h"
 #include "nvmtl_gpu_policy.h"
 #include "nvmtl_card_select.h"
-#include "nvmtl_settings_gate.h"
 extern uint64_t nvmtl_card_registry_id;   // nvmtl_vk.c
 // The application profile matched for this process (nvmtl_app_profile.h), or NULL. Set once by nvmtl_conf_settle
 // (NVMTLObjects.m), which reads nvrm610.conf and applies the profile before any knob is read.
@@ -378,14 +377,6 @@ static bool nvmtl_decode_is_delegated(const char *me)
     CFBundleRef main = CFBundleGetMainBundle();
     CFStringRef ident = main ? CFBundleGetIdentifier(main) : NULL;
     return ident && CFStringHasPrefix(ident, CFSTR("com.apple."));
-}
-static bool nvmtl_is_system_settings_process(void)
-{
-    CFBundleRef main = CFBundleGetMainBundle();
-    CFStringRef ident = main ? CFBundleGetIdentifier(main) : NULL;
-    char bundle_id[256];
-    return ident && CFStringGetCString(ident, bundle_id, sizeof bundle_id, kCFStringEncodingUTF8)
-        && nvmtl_is_system_settings_bundle(bundle_id);
 }
 static void nvmtl_nvdec_register(void)
 {
@@ -1057,17 +1048,13 @@ static id nvmtl_refuse_before_init(id obj)
         return nil;
     }
     nvmtl_gl_caps_enable();
-    if (nvmtl_is_system_settings_process()) {
-        nvlog("  System Settings process: skipping process-local video codec registration; NVIDIA Metal remains enabled");
-    } else {
-        if (nvmtl_vk_vendor() == 0x1002 || nvmtl_vk_vendor() == 0x8086) nvmtl_nmxvt_register();
-        if (nvmtl_vk_vendor() == 0x10de) {   /* NVDEC/NVENC are NVIDIA engines reached through NVRM */
-            nvmtl_nvdec_register();
-            nvmtl_nvenc_register();
-            nvmtl_nvdec_hevc_register();
-            nvmtl_nvenc_hevc_register();
-            nvmtl_nvencvt_register(false);   // last, so the external codecs register above ours
-        }
+    if (nvmtl_vk_vendor() == 0x1002 || nvmtl_vk_vendor() == 0x8086) nvmtl_nmxvt_register();
+    if (nvmtl_vk_vendor() == 0x10de) {   /* NVDEC/NVENC are NVIDIA engines reached through NVRM */
+        nvmtl_nvdec_register();
+        nvmtl_nvenc_register();
+        nvmtl_nvdec_hevc_register();
+        nvmtl_nvenc_hevc_register();
+        nvmtl_nvencvt_register(false);   // last, so the external codecs register above ours
     }
     SEL il = sel_registerName("initLimits");
     if ([self respondsToSelector:il]) {
