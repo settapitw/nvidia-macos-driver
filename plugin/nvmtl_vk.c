@@ -4465,54 +4465,61 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
     VkDescriptorImageInfo  dummyI = { VK_NULL_HANDLE, (VkImageView)g_dummyImg.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo  dummyS = { g_dummySampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
     nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
-    uint32_t nw = 0;
-    for (uint32_t i = 0; i < NVMTL_STEX_BASE; i++) {
-        if (!NVMTL_E78_HAS(mask, i)) continue;
-        VkDescriptorType ty = binding_type(i);
-        const nvmtl_slot *sl = nvmtl_slot_checked(t ? &t->s[which][i] : NULL, which, i);
-        const VkDescriptorBufferInfo *pb = NULL; const VkDescriptorImageInfo *pi = NULL;
-        if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
-            if (i == NVMTL_ADDRESS_BINDING) pb = &addressInfo;
-            else if (sl && sl->kind == NVMTL_SLOT_BUF && (sl->off % NVMTL_SSBO_ALIGN) == 0) {
-                bi[i] = (VkDescriptorBufferInfo){ (VkBuffer)sl->h, sl->off, VK_WHOLE_SIZE }; pb = &bi[i];
+    uint32_t nw = 0, nbi = 0, nii = 0, ntv = 0;
+    const uint32_t nwords = (NVMTL_STEX_BASE + 63u) / 64u;
+    for (uint32_t wd = 0; wd < nwords; wd++) {
+        uint64_t bits = mask ? mask[wd] : ~0ull;
+        const uint32_t base = wd * 64u;
+        if (base + 64u > NVMTL_STEX_BASE) bits &= (1ull << (NVMTL_STEX_BASE - base)) - 1ull;
+        while (bits) {
+            const uint32_t i = base + (uint32_t)__builtin_ctzll(bits);
+            bits &= bits - 1ull;
+            VkDescriptorType ty = binding_type(i);
+            const nvmtl_slot *sl = nvmtl_slot_checked(t ? &t->s[which][i] : NULL, which, i);
+            const VkDescriptorBufferInfo *pb = NULL; const VkDescriptorImageInfo *pi = NULL;
+            if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+                if (i == NVMTL_ADDRESS_BINDING) pb = &addressInfo;
+                else if (sl && sl->kind == NVMTL_SLOT_BUF && (sl->off % NVMTL_SSBO_ALIGN) == 0) {
+                    bi[nbi] = (VkDescriptorBufferInfo){ (VkBuffer)sl->h, sl->off, VK_WHOLE_SIZE }; pb = &bi[nbi++];
+                } else {
+                    if (sl && sl->kind == NVMTL_SLOT_BUF) { static int said; if (!said++) nvlog("vk: buffer slot %u is bound at offset %zu, not a multiple of %d — reachable only through the address table", i, sl->off, NVMTL_SSBO_ALIGN); }
+                    pb = &dummyB;
+                }
+            } else if (ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+                const uint32_t k = i - NVMTL_NBUF; const int wantT = tb && ((tb[k >> 6] >> (k & 63)) & 1);
+                if (wantT) {
+                    tv[ntv] = (VkBufferView)(sl && sl->kind == NVMTL_SLOT_TEXBUF && sl->h ? sl->h : g_dummyTexView);
+                    w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, NULL, NULL, &tv[ntv++] };
+                    continue;
+                }
+                if (NVMTL_COPY_HAS(copym, i)) { cp[ncp++] = (VkCopyDescriptorSet){ VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, NULL, from, NVMTL_BINDING_NUMBER(i), 0, set, NVMTL_BINDING_NUMBER(i), 0, 1 }; continue; }
+                // A texture slot whose sampled view could not be built is recorded with a null handle. The descriptor
+                // written for it is the dummy image, never the null handle: a null view reads as zero in NVK, and a
+                // debug NVK asserts on any handle that is not a live image view.
+                if (sl && sl->kind == NVMTL_SLOT_TEX && sl->h) { ii[nii] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, (VkImageView)sl->h, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }; pi = &ii[nii++]; }
+                else {
+                    if (sl && sl->kind == NVMTL_SLOT_TEX) { static int said; if (!said++) nvlog("vk: texture slot %u is bound to a texture with no sampled view - the dummy image is bound instead (said once)", i - NVMTL_NBUF); }
+                    pi = &dummyI;
+                }
             } else {
-                if (sl && sl->kind == NVMTL_SLOT_BUF) { static int said; if (!said++) nvlog("vk: buffer slot %u is bound at offset %zu, not a multiple of %d — reachable only through the address table", i, sl->off, NVMTL_SSBO_ALIGN); }
-                pb = &dummyB;
+                if (NVMTL_COPY_HAS(copym, i)) { cp[ncp++] = (VkCopyDescriptorSet){ VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, NULL, from, NVMTL_BINDING_NUMBER(i), 0, set, NVMTL_BINDING_NUMBER(i), 0, 1 }; continue; }
+                // Same for a sampler slot: a sampler state whose VkSampler was never created binds the dummy sampler.
+                if (sl && sl->kind == NVMTL_SLOT_SAMP && sl->h) { ii[nii] = (VkDescriptorImageInfo){ (VkSampler)sl->h, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED }; pi = &ii[nii++]; }
+                else {
+                    if (sl && sl->kind == NVMTL_SLOT_SAMP) { static int said; if (!said++) nvlog("vk: sampler slot %u is bound to a sampler state with no VkSampler - the dummy sampler is bound instead (said once)", i - NVMTL_NBUF - NVMTL_NTEX); }
+                    pi = &dummyS;
+                }
             }
-        } else if (ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
-            const uint32_t k = i - NVMTL_NBUF; const int wantT = tb && ((tb[k >> 6] >> (k & 63)) & 1);
-            if (wantT) {
-                tv[i] = (VkBufferView)(sl && sl->kind == NVMTL_SLOT_TEXBUF && sl->h ? sl->h : g_dummyTexView);
-                w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, NULL, NULL, &tv[i] };
-                continue;
-            }
-            if (NVMTL_COPY_HAS(copym, i)) { cp[ncp++] = (VkCopyDescriptorSet){ VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, NULL, from, NVMTL_BINDING_NUMBER(i), 0, set, NVMTL_BINDING_NUMBER(i), 0, 1 }; continue; }
-            // A texture slot whose sampled view could not be built is recorded with a null handle. The descriptor
-            // written for it is the dummy image, never the null handle: a null view reads as zero in NVK, and a
-            // debug NVK asserts on any handle that is not a live image view.
-            if (sl && sl->kind == NVMTL_SLOT_TEX && sl->h) { ii[i] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, (VkImageView)sl->h, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }; pi = &ii[i]; }
-            else {
-                if (sl && sl->kind == NVMTL_SLOT_TEX) { static int said; if (!said++) nvlog("vk: texture slot %u is bound to a texture with no sampled view - the dummy image is bound instead (said once)", i - NVMTL_NBUF); }
-                pi = &dummyI;
-            }
-        } else {
-            if (NVMTL_COPY_HAS(copym, i)) { cp[ncp++] = (VkCopyDescriptorSet){ VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, NULL, from, NVMTL_BINDING_NUMBER(i), 0, set, NVMTL_BINDING_NUMBER(i), 0, 1 }; continue; }
-            // Same for a sampler slot: a sampler state whose VkSampler was never created binds the dummy sampler.
-            if (sl && sl->kind == NVMTL_SLOT_SAMP && sl->h) { ii[i] = (VkDescriptorImageInfo){ (VkSampler)sl->h, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED }; pi = &ii[i]; }
-            else {
-                if (sl && sl->kind == NVMTL_SLOT_SAMP) { static int said; if (!said++) nvlog("vk: sampler slot %u is bound to a sampler state with no VkSampler - the dummy sampler is bound instead (said once)", i - NVMTL_NBUF - NVMTL_NTEX); }
-                pi = &dummyS;
-            }
+            w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, ty, pi, pb, NULL };
         }
-        w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, ty, pi, pb, NULL };
     }
     if (stex_hi > NVMTL_NSTEX) stex_hi = NVMTL_NSTEX;
     for (uint32_t j = 0; j < stex_hi; j++) {
         uint32_t i = NVMTL_STEX_BASE + j;
         const nvmtl_slot *sl = nvmtl_slot_checked(t ? &t->s[which][i] : NULL, which, i);
         if (tb && ((tb[2 + (j >> 6)] >> (j & 63)) & 1)) {
-            tv[i] = (VkBufferView)(sl && sl->kind == NVMTL_SLOT_TEXBUF && sl->h ? sl->h : g_dummyTexView);
-            w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, NULL, NULL, &tv[i] };
+            tv[ntv] = (VkBufferView)(sl && sl->kind == NVMTL_SLOT_TEXBUF && sl->h ? sl->h : g_dummyTexView);
+            w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, NULL, NULL, &tv[ntv++] };
             continue;
         }
         if (NVMTL_COPY_HAS(copym, i)) { cp[ncp++] = (VkCopyDescriptorSet){ VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, NULL, from, NVMTL_BINDING_NUMBER(i), 0, set, NVMTL_BINDING_NUMBER(i), 0, 1 }; continue; }
@@ -4520,8 +4527,8 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
         void *view = bound ? sl->h : g_dummyStex.view;
         if (!bound) { static int said; if (!said++) nvlog("vk: storage texture %u is declared by the shader (through %u) but nothing writable is bound there — %s", j, stex_hi - 1, view ? "dummy" : "left UNWRITTEN"); }
         if (!view) continue;
-        ii[i] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, (VkImageView)view, VK_IMAGE_LAYOUT_GENERAL };
-        w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[i], NULL, NULL };
+        ii[nii] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, (VkImageView)view, VK_IMAGE_LAYOUT_GENERAL };
+        w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[nii++], NULL, NULL };
     }
     if (uniform)
         w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set,
@@ -4706,6 +4713,23 @@ int nvmtl_vk_bind_parked_sampler(nvk_cmdbuf *c, uint32_t set, uint32_t index, nv
     t->park_kind[set][index] = t->s[set][b].kind; t->park_h[set][index] = t->s[set][b].h;
     t->park_mask[set] |= bit;
     return 0;
+}
+int nvmtl_vk_parked_sampler_is(nvk_cmdbuf *c, uint32_t set, uint32_t index, const nvk_sampler *s)
+{
+    nvmtl_bindtable *t = c ? (nvmtl_bindtable *)c->table : NULL;
+    if (!t || set > 1 || index >= NVMTL_NSAMP) return 0;
+    const uint32_t b = NVMTL_NBUF + NVMTL_NTEX + index, bit = 1u << index;
+    const uint8_t want_kind = s ? NVMTL_SLOT_SAMP : NVMTL_SLOT_NONE;
+    void *const want_h = s ? s->s : NULL;
+    if (!nvmtl_sampler_restore_on())
+        return t->s[set][b].kind == want_kind && t->s[set][b].h == want_h;
+    return (t->park_mask[set] & bit) != 0 && t->park_kind[set][index] == want_kind && t->park_h[set][index] == want_h
+        && t->s[set][b].kind == want_kind && t->s[set][b].h == want_h;
+}
+int nvmtl_vk_parked_samplers_empty(nvk_cmdbuf *c, uint32_t set)
+{
+    nvmtl_bindtable *t = c ? (nvmtl_bindtable *)c->table : NULL;
+    return !t || set > 1 || t->park_mask[set] == 0;
 }
 void nvmtl_vk_parked_samplers_keep(nvk_cmdbuf *c, uint32_t set, uint32_t keep)
 {
@@ -5086,10 +5110,18 @@ static void nvmtl_bind_graphics_sets(nvk_cmdbuf *c, VkPipelineLayout layout, uin
     for (uint32_t i = 0; same && i < count; i++) same = c->graphics_sets[i] == (void *)sets[i];
     for (uint32_t i = 0; same && i < offset_count; i++) same = c->graphics_offsets[i] == offsets[i];
     if (same) return;
+    if (c->graphics_layout != (void *)layout) { c->graphics_fetch_layout = NULL; c->graphics_fetch_set = NULL; }
     pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, count, sets, offset_count, offsets);
     c->graphics_layout = (void *)layout; c->graphics_set_count = count; c->graphics_offset_count = offset_count;
     for (uint32_t i = 0; i < count; i++) c->graphics_sets[i] = (void *)sets[i];
     for (uint32_t i = 0; i < offset_count; i++) c->graphics_offsets[i] = offsets[i];
+}
+static void nvmtl_bind_graphics_fetch_set(nvk_cmdbuf *c, VkPipelineLayout layout, VkDescriptorSet set)
+{
+    if (c->graphics_fetch_layout == (void *)layout && c->graphics_fetch_set == (void *)set) return;
+    pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, NVMTL_FETCH_SET, 1, &set, 0, NULL);
+    c->graphics_fetch_layout = (void *)layout;
+    c->graphics_fetch_set = (void *)set;
 }
 
 void nvmtl_vk_cmd_bind_set(nvk_cmdbuf *c, nvk_pipeline *p)
@@ -5116,17 +5148,17 @@ void nvmtl_vk_cmd_bind_set(nvk_cmdbuf *c, nvk_pipeline *p)
         /* the encoder copied the attachments just before this draw (nvmtlFetchCopy) */
         VkDescriptorSet cs = nvmtl_fcopy_set(c, p->fetch_copy);
         if (!cs) { static int said; if (said++ < 4) nvlog("vk: fetch copy set could not be made (mask 0x%x) - this draw is skipped", p->fetch_copy); c->nobind = 1; return; }
-        pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipelineLayout)p->layout, NVMTL_FETCH_SET, 1, &cs, 0, NULL);
+        nvmtl_bind_graphics_fetch_set(c, (VkPipelineLayout)p->layout, cs);
     }
     if (p->fetch_zero) {
         VkDescriptorSet zs = nvmtl_fetch_zero_set();
-        if (zs) pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipelineLayout)p->layout, NVMTL_FETCH_SET, 1, &zs, 0, NULL);
+        if (zs) nvmtl_bind_graphics_fetch_set(c, (VkPipelineLayout)p->layout, zs);
         else { static int said; if (said++ < 4) nvlog("vk: no descriptor set for the [[color(n)]] reads of a pipeline with fetch off - they stay undefined"); }
     }
     if (p->fetch_mask && c->in_rp) {
         VkDescriptorSet fs = nvmtl_fetch_set(c, p->fetch_mask);
         if (!fs) { static int said; if (said++ < 4) nvlog("vk: framebuffer fetch set could not be made (mask 0x%x) - this draw is skipped", p->fetch_mask); c->nobind = 1; return; }
-        pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipelineLayout)p->layout, NVMTL_FETCH_SET, 1, &fs, 0, NULL);
+        nvmtl_bind_graphics_fetch_set(c, (VkPipelineLayout)p->layout, fs);
         nvmtl_fetch_barrier(c);
         c->fetch_draw = 1;
     }
@@ -5185,10 +5217,13 @@ static int nvmtl_vk_depth_create_full_lifetime_body(uint32_t w, uint32_t h, uint
 
 void nvmtl_vk_cmd_set_depth(nvk_cmdbuf *c, int test, int write, int compare)
 {
+    const uint8_t t_ = test ? 1u : 0u, w_ = write ? 1u : 0u, cmp_ = (uint8_t)compare;
     c->depth_write = write;
-    pvkCmdSetDepthTestEnable(c->cb, test ? VK_TRUE : VK_FALSE);
-    pvkCmdSetDepthWriteEnable(c->cb, write ? VK_TRUE : VK_FALSE);
-    pvkCmdSetDepthCompareOp(c->cb, (VkCompareOp)compare);
+    if (c->dyn_depth_valid && c->dyn_depth_test == t_ && c->dyn_depth_write == w_ && c->dyn_depth_cmp == cmp_) return;
+    if (!c->dyn_depth_valid || c->dyn_depth_test != t_) pvkCmdSetDepthTestEnable(c->cb, t_ ? VK_TRUE : VK_FALSE);
+    if (!c->dyn_depth_valid || c->dyn_depth_write != w_) pvkCmdSetDepthWriteEnable(c->cb, w_ ? VK_TRUE : VK_FALSE);
+    if (!c->dyn_depth_valid || c->dyn_depth_cmp != cmp_) pvkCmdSetDepthCompareOp(c->cb, (VkCompareOp)compare);
+    c->dyn_depth_valid = 1; c->dyn_depth_test = t_; c->dyn_depth_write = w_; c->dyn_depth_cmp = cmp_;
 }
 
 int nvmtl_vk_pipeline_create_depth(const void *vs, size_t vn, const void *fs, size_t fn, int bgra, int hasDepth, nvk_pipeline *out)
@@ -7728,6 +7763,8 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
     if (p->pipe) nvmtl_vk_cmd_bind_pipeline(c, p);
     VkViewport vp = { 0, (float)ps->h, (float)ps->w, -(float)ps->h, 0, 1 }; VkRect2D sc = { { 0, 0 }, { ps->w, ps->h } };
     pvkCmdSetViewport(c->cb, 0, 1, &vp); pvkCmdSetScissor(c->cb, 0, 1, &sc);
+    c->dyn_vp[0] = vp.x; c->dyn_vp[1] = vp.y; c->dyn_vp[2] = vp.width; c->dyn_vp[3] = vp.height; c->dyn_vp[4] = vp.minDepth; c->dyn_vp[5] = vp.maxDepth; c->dyn_vp_valid = 1;
+    c->dyn_sc[0] = 0; c->dyn_sc[1] = 0; c->dyn_sc[2] = (int32_t)ps->w; c->dyn_sc[3] = (int32_t)ps->h; c->dyn_sc_valid = 1;
     return 0;
 }
 int nvmtl_vk_cmd_begin_render_ms(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p, const float clear[4], uint32_t load, nvk_image *resolve)
@@ -8058,7 +8095,12 @@ void nvmtl_vk_cmd_set_viewport(nvk_cmdbuf *c, float x, float y, float w, float h
        every run. The !(>=) form also sends NaN to Metal's defaults, 0 and 1. */
     if (!(zn >= 0.0f)) zn = 0.0f; else if (zn > 1.0f) zn = 1.0f;
     if (!(zf >= 0.0f)) zf = isnan(zf) ? 1.0f : 0.0f; else if (zf > 1.0f) zf = 1.0f;
-    VkViewport vp = { x, y + h, w, -h, zn, zf }; pvkCmdSetViewport(c->cb, 0, 1, &vp);
+    const float vy = y + h, vh = -h;
+    if (c->dyn_vp_valid && c->dyn_vp[0] == x && c->dyn_vp[1] == vy && c->dyn_vp[2] == w &&
+        c->dyn_vp[3] == vh && c->dyn_vp[4] == zn && c->dyn_vp[5] == zf) return;
+    VkViewport vp = { x, vy, w, vh, zn, zf }; pvkCmdSetViewport(c->cb, 0, 1, &vp);
+    c->dyn_vp[0] = x; c->dyn_vp[1] = vy; c->dyn_vp[2] = w; c->dyn_vp[3] = vh; c->dyn_vp[4] = zn; c->dyn_vp[5] = zf;
+    c->dyn_vp_valid = 1;
 }
 static void nvmtl_vk_zero_dummies(void)
 {
@@ -8199,10 +8241,17 @@ void nvmtl_vk_cmd_draw(nvk_cmdbuf *c, uint32_t first, uint32_t count, uint32_t i
     NVMTL_SEMU_DRAW(c, pvkCmdDraw(c->cb, count, n, first, baseInstance));
 }
 void nvmtl_vk_cmd_set_scissor(nvk_cmdbuf *c, int32_t x, int32_t y, uint32_t w, uint32_t h)
-{ VkRect2D r = { { x, y }, { w, h } }; pvkCmdSetScissor(c->cb, 0, 1, &r); }
+{
+    if (c->dyn_sc_valid && c->dyn_sc[0] == x && c->dyn_sc[1] == y &&
+        c->dyn_sc[2] == (int32_t)w && c->dyn_sc[3] == (int32_t)h) return;
+    VkRect2D r = { { x, y }, { w, h } }; pvkCmdSetScissor(c->cb, 0, 1, &r);
+    c->dyn_sc[0] = x; c->dyn_sc[1] = y; c->dyn_sc[2] = (int32_t)w; c->dyn_sc[3] = (int32_t)h;
+    c->dyn_sc_valid = 1;
+}
 void nvmtl_vk_cmd_bind_pipeline(nvk_cmdbuf *c, nvk_pipeline *p) {
     p = nvmtl_uniform_cbuf_pick(c, p);
     if (p->pipe && c->graphics_pipeline == p->pipe) return;
+    if (p->vin_dyn != c->vb_last_dyn) { c->vb_valid = 0; c->vb_last_dyn = p->vin_dyn; }
     pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)p->pipe);
     c->graphics_pipeline = p->pipe;
     if (p->db_dyn) {
@@ -8217,9 +8266,13 @@ int nvmtl_vk_cmd_set_topology(nvk_cmdbuf *c, unsigned mtlType) {
     if (mtlType > 4) { static int said; if (said++ < 4) nvlog("G14 draw: unknown MTLPrimitiveType %u — NOT drawn", mtlType); return -1; }
     if (mtlType < 3 && !g_topo_any) { static int said2; if (said2++ < 4) nvlog("G14 draw: point/line primitives need "
         "dynamicPrimitiveTopologyUnrestricted, which this device does not report — NOT drawn (was: rasterised as triangles)"); return -1; }
+    const uint8_t restart = ((mtlType == 2 || mtlType == 4) && !c->restart_off) ? 1u : 0u;
+    if (c->dyn_topo_valid && c->topo == mtlType && c->dyn_topo_restart == restart) return 0;
+    if (!c->dyn_topo_valid || c->topo != mtlType) pvkCmdSetPrimitiveTopology(c->cb, map[mtlType]);
+    if (!c->dyn_topo_valid || c->dyn_topo_restart != restart) pvkCmdSetPrimitiveRestartEnable(c->cb, restart ? VK_TRUE : VK_FALSE);
     c->topo = mtlType;
-    pvkCmdSetPrimitiveTopology(c->cb, map[mtlType]);
-    pvkCmdSetPrimitiveRestartEnable(c->cb, (mtlType == 2 || mtlType == 4) && !c->restart_off ? VK_TRUE : VK_FALSE);
+    c->dyn_topo_restart = restart;
+    c->dyn_topo_valid = 1;
     if (mtlType != 3) { static int told[5]; if (!told[mtlType]++) nvlog("G14 first draw of MTLPrimitiveType %u in this process", mtlType); }
     return 0;
 }
@@ -8227,29 +8280,45 @@ int nvmtl_vk_cmd_vertex_inputs(nvk_cmdbuf *c, const nvk_pipeline *p, const uint3
 {
     if (c->nobind || !p || !p->vin_mask) return 0;
     nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
-    for (uint32_t i = 0; i < NVMTL_NVIN; i++) if (p->vin_mask & (1u << i)) {
+    for (uint32_t m = p->vin_mask; m; m &= m - 1u) {
+        const uint32_t i = (uint32_t)__builtin_ctz(m);
+        if (i >= NVMTL_NVIN) break;
         nvmtl_slot *sl = t ? &t->s[0][i] : NULL;
         if (!sl || sl->kind != NVMTL_SLOT_BUF || !sl->h) { static int said; if (said++ < 8) nvlog("G16 draw: the pipeline fetches vertex "
             "attributes from buffer index %u and nothing is bound there — NOT drawn", i); return -1; }
         VkBuffer b = (VkBuffer)sl->h; VkDeviceSize off = sl->off;
-        if (!p->vin_dyn) { pvkCmdBindVertexBuffers(c->cb, i, 1, &b, &off); continue; }
+        const uint32_t bit = 1u << i;
+        if (!p->vin_dyn) {
+            if ((c->vb_valid & bit) && c->vb_buf[i] == (void *)b && c->vb_off[i] == (uint64_t)off && c->vb_stride[i] == UINT32_MAX) continue;
+            pvkCmdBindVertexBuffers(c->cb, i, 1, &b, &off);
+            c->vb_buf[i] = (void *)b; c->vb_off[i] = (uint64_t)off; c->vb_stride[i] = UINT32_MAX; c->vb_valid |= bit;
+            continue;
+        }
         VkDeviceSize st = p->vin_stride[i];
-        if (p->vin_dyn & (1u << i)) {
-            if (!vstride || !(vset & (1u << i))) { static int said; if (said++ < 8) nvlog("apps-dyn draw: buffer index %u has a dynamic stride "
+        if (p->vin_dyn & bit) {
+            if (!vstride || !(vset & bit)) { static int said; if (said++ < 8) nvlog("apps-dyn draw: buffer index %u has a dynamic stride "
                 "(MTLBufferLayoutStrideDynamic) and no attributeStride was set there — NOT drawn", i); return -1; }
             st = vstride[i];
             if (st > g_lim.maxVertexInputBindingStride) { static int said; if (said++ < 8) nvlog("apps-dyn draw: attributeStride %llu at "
                 "buffer index %u is past maxVertexInputBindingStride %u — NOT drawn", (unsigned long long)st, i, g_lim.maxVertexInputBindingStride); return -1; }
         }
+        if ((c->vb_valid & bit) && c->vb_buf[i] == (void *)b && c->vb_off[i] == (uint64_t)off && c->vb_stride[i] == (uint32_t)st) continue;
         pvkCmdBindVertexBuffers2(c->cb, i, 1, &b, &off, NULL, &st);
+        c->vb_buf[i] = (void *)b; c->vb_off[i] = (uint64_t)off; c->vb_stride[i] = (uint32_t)st; c->vb_valid |= bit;
     }
     return 0;
 }
 void nvmtl_vk_cmd_set_cull(nvk_cmdbuf *c, int mode)
 {
-    int m = mode & 3;
-    pvkCmdSetCullMode(c->cb, m == 1 ? VK_CULL_MODE_FRONT_BIT : m == 2 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
-    pvkCmdSetFrontFace(c->cb, (mode & 4) ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
+    const uint8_t cm = (uint8_t)(mode & 7);
+    if (c->dyn_cull_valid && c->dyn_cull_mode == cm) return;
+    int m = cm & 3;
+    if (!c->dyn_cull_valid || (c->dyn_cull_mode & 3) != m)
+        pvkCmdSetCullMode(c->cb, m == 1 ? VK_CULL_MODE_FRONT_BIT : m == 2 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
+    if (!c->dyn_cull_valid || (c->dyn_cull_mode & 4) != (cm & 4))
+        pvkCmdSetFrontFace(c->cb, (cm & 4) ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
+    c->dyn_cull_mode = cm;
+    c->dyn_cull_valid = 1;
 }
 // An index offset at or past the end of the index buffer: Vulkan's whole-size bind then underflows to a range over
 // 4 GB and NVK's assert aborted the app (1.13 crash report, a video app drawing through OpenGL). Metal treats such a draw
@@ -8261,11 +8330,18 @@ static int nvmtl_index_range_ok(const nvk_buffer *idx, size_t offset)
                                         (unsigned long long)(idx ? idx->size : 0));
     return 0;
 }
+static inline void nvmtl_bind_index_buffer(nvk_cmdbuf *c, const nvk_buffer *idx, size_t offset, int is32)
+{
+    const int ty = is32 ? 1 : 0;
+    if (c->bound_idx_valid && c->bound_idx_buf == idx->buf && c->bound_idx_off == offset && c->bound_idx_type == ty) return;
+    pvkCmdBindIndexBuffer(c->cb, (VkBuffer)idx->buf, offset, is32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+    c->bound_idx_buf = idx->buf; c->bound_idx_off = offset; c->bound_idx_type = ty; c->bound_idx_valid = 1;
+}
 void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, uint32_t count, int is32,
                                uint32_t instances, int32_t baseVertex, uint32_t baseInstance)
 {
     if (!nvmtl_index_range_ok(idx, offset)) return;
-    pvkCmdBindIndexBuffer(c->cb, (VkBuffer)idx->buf, offset, is32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+    nvmtl_bind_index_buffer(c, idx, offset, is32);
     if (c->nobind) return;
     const uint32_t n = instances ? instances : 1;
     if (nvmtl_fetch_split(c, count, n)) {
@@ -8278,23 +8354,49 @@ void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, ui
     NVMTL_SEMU_DRAW(c, pvkCmdDrawIndexed(c->cb, count, n, 0, baseVertex, baseInstance));
 }
 
-void nvmtl_vk_cmd_set_blend_color(nvk_cmdbuf *c, const float rgba[4]) { pvkCmdSetBlendConstants(c->cb, rgba); }
+void nvmtl_vk_cmd_set_blend_color(nvk_cmdbuf *c, const float rgba[4])
+{
+    if (c->dyn_blend_valid && c->dyn_blend[0] == rgba[0] && c->dyn_blend[1] == rgba[1] &&
+        c->dyn_blend[2] == rgba[2] && c->dyn_blend[3] == rgba[3]) return;
+    pvkCmdSetBlendConstants(c->cb, rgba);
+    memcpy(c->dyn_blend, rgba, sizeof c->dyn_blend);
+    c->dyn_blend_valid = 1;
+}
 void nvmtl_vk_cmd_set_stencil_ref(nvk_cmdbuf *c, uint32_t front, uint32_t back)
 {
+    if (c->dyn_st_ref_valid && c->st_ref[0] == front && c->st_ref[1] == back) return;
     c->st_ref[0] = front; c->st_ref[1] = back;
-    pvkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_FRONT_BIT, front);
-    pvkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_BACK_BIT, back);
+    if (front == back) {
+        pvkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_FRONT_AND_BACK, front);
+    } else {
+        pvkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_FRONT_BIT, front);
+        pvkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_BACK_BIT, back);
+    }
+    c->dyn_st_ref_valid = 1;
 }
 void nvmtl_vk_cmd_set_stencil(nvk_cmdbuf *c, int enable, const uint32_t *f, const uint32_t *b)
 {
+    const uint8_t en = enable ? 1u : 0u;
+    if (c->dyn_st_valid && c->dyn_st_enable == en &&
+        (!en || (memcmp(c->dyn_st_f, f, sizeof c->dyn_st_f) == 0 && memcmp(c->dyn_st_b, b, sizeof c->dyn_st_b) == 0)))
+        return;
     const uint32_t *o[2] = { f, b }; const VkStencilFaceFlags face[2] = { VK_STENCIL_FACE_FRONT_BIT, VK_STENCIL_FACE_BACK_BIT };
-    pvkCmdSetStencilTestEnable(c->cb, enable ? VK_TRUE : VK_FALSE);
-    for (int i = 0; i < 2; i++) {
-        pvkCmdSetStencilOp(c->cb, face[i], (VkStencilOp)o[i][1], (VkStencilOp)o[i][3], (VkStencilOp)o[i][2], (VkCompareOp)o[i][0]);
-        pvkCmdSetStencilCompareMask(c->cb, face[i], o[i][4]);
-        pvkCmdSetStencilWriteMask(c->cb, face[i], o[i][5]);
-        c->st_wmask[i] = enable ? o[i][5] : 0;
+    if (!c->dyn_st_valid || c->dyn_st_enable != en)
+        pvkCmdSetStencilTestEnable(c->cb, en ? VK_TRUE : VK_FALSE);
+    if (!c->dyn_st_valid || en) {
+        for (int i = 0; i < 2; i++) {
+            pvkCmdSetStencilOp(c->cb, face[i], (VkStencilOp)o[i][1], (VkStencilOp)o[i][3], (VkStencilOp)o[i][2], (VkCompareOp)o[i][0]);
+            pvkCmdSetStencilCompareMask(c->cb, face[i], o[i][4]);
+            pvkCmdSetStencilWriteMask(c->cb, face[i], o[i][5]);
+            c->st_wmask[i] = en ? o[i][5] : 0;
+        }
+        memcpy(c->dyn_st_f, f, sizeof c->dyn_st_f);
+        memcpy(c->dyn_st_b, b, sizeof c->dyn_st_b);
+    } else {
+        c->st_wmask[0] = 0; c->st_wmask[1] = 0;
     }
+    c->dyn_st_enable = en;
+    c->dyn_st_valid = 1;
 }
 // Returns -1 when the device has no depthBounds feature and the test was asked for; the caller says so once.
 // Vulkan needs the range inside [0, 1] without VK_EXT_depth_range_unrestricted; a stored depth is in that range
@@ -8311,8 +8413,11 @@ int nvmtl_vk_cmd_set_depth_bounds(nvk_cmdbuf *c, int on, float lo, float hi)
 }
 void nvmtl_vk_cmd_set_depth_bias(nvk_cmdbuf *c, float constant, float slope, float clamp)
 {
+    if (c->dyn_dbias_valid && c->dyn_dbias[0] == constant && c->dyn_dbias[1] == slope && c->dyn_dbias[2] == clamp) return;
     pvkCmdSetDepthBiasEnable(c->cb, constant != 0.0f || slope != 0.0f);
     pvkCmdSetDepthBias(c->cb, constant, clamp, slope);
+    c->dyn_dbias[0] = constant; c->dyn_dbias[1] = slope; c->dyn_dbias[2] = clamp;
+    c->dyn_dbias_valid = 1;
 }
 void nvmtl_vk_cmd_set_line_width(nvk_cmdbuf *c, float w)
 {
@@ -9696,6 +9801,7 @@ int nvmtl_vk_cmd_draw_patches(nvk_cmdbuf *c, const nvk_pipeline *p, uint64_t fac
     pvkCmdPushConstants(c->cb, (VkPipelineLayout)p->layout, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0, sizeof pc, &pc);
     pvkCmdSetPrimitiveTopology(c->cb, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST);
     pvkCmdSetPrimitiveRestartEnable(c->cb, VK_FALSE);
+    c->dyn_topo_valid = 0;
     if (ind) pvkCmdDrawIndirect(c->cb, (VkBuffer)ind->buf, indoff, 1, 0);
     else pvkCmdDraw(c->cb, count, instances ? instances : 1, start, baseInstance);
     { static int told; if (!told++) nvlog("tess: first patch draw in this process (%s)", ind ? "indirect" : "direct"); }
@@ -9704,7 +9810,7 @@ int nvmtl_vk_cmd_draw_patches(nvk_cmdbuf *c, const nvk_pipeline *p, uint64_t fac
 void nvmtl_vk_cmd_draw_indexed_indirect(nvk_cmdbuf *c, nvk_buffer *idx, size_t idxOff, int is32, nvk_buffer *b, size_t off)
 {
     if (!nvmtl_index_range_ok(idx, idxOff)) return;
-    pvkCmdBindIndexBuffer(c->cb, (VkBuffer)idx->buf, idxOff, is32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+    nvmtl_bind_index_buffer(c, idx, idxOff, is32);
     if (c->nobind) return;
     NVMTL_SEMU_DRAW(c, pvkCmdDrawIndexedIndirect(c->cb, (VkBuffer)b->buf, off, 1, 0));
 }
@@ -10235,13 +10341,21 @@ int nvmtl_vk_have_polygon_mode(void) { return g_dyn3; }
 int nvmtl_vk_have_provoking_last(void) { return g_provoking; }
 void nvmtl_vk_cmd_set_provoking_last(nvk_cmdbuf *c, int last)
 {
-    if (g_provoking)
-        pvkCmdSetProvokingVertexModeEXT(c->cb, last ? VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT : VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT);
+    if (!g_provoking) return;
+    const uint8_t v = last ? 1u : 0u;
+    if (c->dyn_prov_valid && c->dyn_prov_last == v) return;
+    pvkCmdSetProvokingVertexModeEXT(c->cb, v ? VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT : VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT);
+    c->dyn_prov_last = v;
+    c->dyn_prov_valid = 1;
 }
 int nvmtl_vk_cmd_set_polygon_mode(nvk_cmdbuf *c, int line)
 {
     if (!g_dyn3 || !pvkCmdSetPolygonModeEXT) return -1;
-    pvkCmdSetPolygonModeEXT(c->cb, line ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
+    const uint8_t v = line ? 1u : 0u;
+    if (c->dyn_poly_valid && c->dyn_poly_line == v) return 0;
+    pvkCmdSetPolygonModeEXT(c->cb, v ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
+    c->dyn_poly_line = v;
+    c->dyn_poly_valid = 1;
     return 0;
 }
 
@@ -10637,7 +10751,11 @@ int nvmtl_vk_cmd_copy_occlusion(nvk_cmdbuf *c, uint32_t first, uint32_t count, n
 int nvmtl_vk_cmd_set_depth_clip(nvk_cmdbuf *c, int clip)
 {
     if (!g_clip || !pvkCmdSetDepthClipEnableEXT) return -1;
-    pvkCmdSetDepthClipEnableEXT(c->cb, clip ? VK_TRUE : VK_FALSE);
+    const uint8_t on = clip ? 1u : 0u;
+    if (c->dyn_dclip_valid && c->dyn_dclip_on == on) return 0;
+    pvkCmdSetDepthClipEnableEXT(c->cb, on ? VK_TRUE : VK_FALSE);
+    c->dyn_dclip_on = on;
+    c->dyn_dclip_valid = 1;
     return 0;
 }
 
@@ -10823,8 +10941,12 @@ int nvmtl_vk_gpu_timestamp(uint64_t *cpu_ns, uint64_t *gpu)
 uint64_t nvmtl_vk_buffer_address(nvk_buffer *b)
 {
     if (!b || !b->buf || !pvkGetBufferDeviceAddress) return 0;
+    uint64_t cached = __atomic_load_n(&b->bda, __ATOMIC_RELAXED);
+    if (cached) return cached;
     VkBufferDeviceAddressInfo i = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, NULL, (VkBuffer)b->buf };
-    return pvkGetBufferDeviceAddress(g_dev, &i);
+    uint64_t a = pvkGetBufferDeviceAddress(g_dev, &i);
+    if (a) __atomic_store_n(&b->bda, a, __ATOMIC_RELAXED);
+    return a;
 }
 
 int nvmtl_vk_cmd_fill_buffer(nvk_cmdbuf *c, nvk_buffer *b, size_t offset, size_t size, uint8_t value)
@@ -11463,11 +11585,13 @@ static int image_pool_bind(nvk_image *out)
         const char *e = getenv("NVMTL_IMAGE_POOL");
         const char *pn = getprogname();
         is_ws = pn && !strcmp(pn, "WindowServer");
+        const int is_ui = is_ws || (pn && (!strcmp(pn, "Dock") || !strcmp(pn, "ControlCenter") ||
+            !strcmp(pn, "Finder") || !strcmp(pn, "SystemUIServer") || !strcmp(pn, "NotificationCenter")));
         if (e && e[0]) on = e[0] != '0';
-        else on = is_ws;
+        else on = is_ui;
         if (on) nvlog("vk: optimal images of up to %u KB share %u MiB VRAM blocks (NVMTL_IMAGE_POOL=%s)",
                       (unsigned)((is_ws ? NVMTL_WS_IMG_POOL_MAX : NVMTL_POOL_MAX) >> 10),
-                      NVMTL_POOL_BLOCK >> 20, e ?: "default(WindowServer)");
+                      NVMTL_POOL_BLOCK >> 20, e ?: (is_ws ? "default(WindowServer)" : "default(UI)"));
     }
     if (!on) return -1;
     const size_t max_bytes = is_ws ? NVMTL_WS_IMG_POOL_MAX : NVMTL_POOL_MAX;

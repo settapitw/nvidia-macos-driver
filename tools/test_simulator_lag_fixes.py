@@ -273,9 +273,15 @@ int main(void)
 
     /* --- Optimal texture recycle cache (nvmtl_opt_tex_cache.h) --- */
     {
-        arm("OTC defaults ON for WindowServer, opt-out with 0, opt-in for other processes",
+        arm("OTC defaults ON for WindowServer and core macOS UI processes, opt-out with 0, opt-in for other processes",
             nvmtl_otc_default_on("WindowServer", NULL) == 1 &&
+            nvmtl_otc_default_on("Dock", NULL) == 1 &&
+            nvmtl_otc_default_on("ControlCenter", NULL) == 1 &&
+            nvmtl_otc_default_on("Finder", NULL) == 1 &&
+            nvmtl_otc_default_on("SystemUIServer", NULL) == 1 &&
+            nvmtl_otc_default_on("NotificationCenter", NULL) == 1 &&
             nvmtl_otc_default_on("WindowServer", "0") == 0 &&
+            nvmtl_otc_default_on("ControlCenter", "0") == 0 &&
             nvmtl_otc_default_on("Simulator", NULL) == 0 &&
             nvmtl_otc_default_on("Simulator", "1") == 1 &&
             nvmtl_otc_default_on(NULL, NULL) == 0);
@@ -463,6 +469,50 @@ check('os-xnu.cpp gates normal os_map_kernel_space kprintf behind nv_xnu_chat() 
       'if (nv_xnu_chat()) kprintf("NVRM-xnu: >os_map_kernel_space' in map_fn
       and 'if (nv_xnu_chat()) kprintf("NVRM-xnu:   mapped ->' in map_fn
       and 'kprintf("NVRM-xnu:   withPhysicalAddress FAILED' in map_fn)
+
+# Draw/compositor hot-path caching & allocation elision
+bda_fn = vk_c.split('uint64_t nvmtl_vk_buffer_address(nvk_buffer *b)')[1].split('\n}\n')[0]
+check('nvmtl_vk.h/c cache buffer device address atomically on nvk_buffer.bda',
+      'uint64_t bda;' in vk_h
+      and '__atomic_load_n(&b->bda, __ATOMIC_RELAXED)' in bda_fn
+      and '__atomic_store_n(&b->bda, a, __ATOMIC_RELAXED)' in bda_fn)
+
+snap_md_fn = vk_c.split('static VkDescriptorSet nvmtl_snapshot_set_md(')[-1].split('\nstatic VkDescriptorSet nvmtl_snapshot_set_c(')[0]
+check('nvmtl_snapshot_set_md walks active descriptor bits with __builtin_ctzll',
+      '__builtin_ctzll(bits)' in snap_md_fn and 'bi[nbi++]' in snap_md_fn and 'ii[nii++]' in snap_md_fn)
+
+check('nvmtl_vk.c deduplicates fetch sets, index/vertex buffers, and graphics dynamic state',
+      all(tok in vk_c for tok in (
+          'static void nvmtl_bind_graphics_fetch_set(',
+          'nvmtl_bind_index_buffer(',
+          'c->dyn_vp_valid',
+          'c->dyn_sc_valid',
+          'c->dyn_cull_valid',
+          'c->dyn_topo_valid',
+          'c->dyn_depth_valid',
+          'c->dyn_st_valid',
+          'c->dyn_st_ref_valid',
+          'c->dyn_blend_valid',
+          'c->dyn_dbias_valid',
+          'c->dyn_poly_valid',
+          'c->dyn_prov_valid',
+          'c->dyn_dclip_valid',
+          'c->vb_valid',
+          '!strcmp(pn, "ControlCenter")',
+      )))
+
+check('NVMTLEmbedded.m uses flat static sampler arrays and parked sampler fast-paths',
+      'uint32_t _staticSlots[32]; __strong id _staticObjs[32]; uint32_t _staticCount;' in obj_h
+      and 'nvmtl_vk_parked_samplers_empty(&cb->_c, set)' in emb_m
+      and 'nvmtl_vk_parked_sampler_is(&cb->_c, set, slot, &s->_s)' in emb_m)
+
+end_fn = obj_m.split('- (void)endEncoding {')[1].split('\n- (void)setViewport:')[0]
+check('NVMTLObjects.m guards endEncoding visibility dict, lazy-allocates pixel sampler dicts, and skips unchanged buffer binds',
+      'if (_visRecords.count)' in end_fn
+      and 'if (ps || _fragmentSamplers)' in obj_m
+      and 'if (ps || _vertexSamplers)' in obj_m
+      and 'if (sameObj && i < 29 && _vbufOff[i] == off && !nvmtl_hz_mode() && !nvmtl_trace_on()) return;' in obj_m
+      and 'if (sameObj && i < 31 && _fbufOff[i] == off && !nvmtl_hz_mode() && !nvmtl_trace_on()) return;' in obj_m)
 
 print(f'\nTotal failures: {fails}')
 sys.exit(1 if fails else 0)

@@ -164,14 +164,14 @@ static id<MTLSamplerState> nvmtl_static_sampler_from(NSDictionary *st, id<MTLDev
     if (bad) return nil;
     return [device newSamplerStateWithDescriptor:d];
 }
-static NSArray<NSArray *> *nvmtl_static_samplers(NVMTLFunction *fn)
+static uint32_t nvmtl_static_samplers_init(NVMTLFunction *fn)
 {
     if (atomic_load_explicit(&fn->_staticSamplersReady, memory_order_acquire))
-        return fn->_staticSamplers;
+        return fn->_staticCount;
     @synchronized (fn) {
         if (atomic_load_explicit(&fn->_staticSamplersReady, memory_order_acquire))
-            return fn->_staticSamplers;
-        NSMutableArray *out = [NSMutableArray new];
+            return fn->_staticCount;
+        uint32_t count = 0;
         uint32_t keep = 0;
         char e[512] = { 0 };
         NSData *d = (fn->_air && fn->_stage.length && nvmtl_xlate_ready() && xlate_refl)
@@ -184,18 +184,22 @@ static NSArray<NSArray *> *nvmtl_static_samplers(NVMTLFunction *fn)
             if (![slot isKindOfClass:[NSNumber class]] || ![st isKindOfClass:[NSDictionary class]]) continue;
             id<MTLSamplerState> s = nvmtl_static_sampler_from(st, [fn device]);
             if (s) {
-                [out addObject:@[slot, s]];
                 const uint32_t idx = slot.unsignedIntValue;
+                if (count < 32) {
+                    fn->_staticSlots[count] = idx;
+                    fn->_staticObjs[count] = s;
+                    count++;
+                }
                 if (idx < 32) keep |= 1u << idx;
             }
             else nvlog("static sampler: %s slot %@ NOT created - it keeps the dummy sampler", fn->_fname.UTF8String, slot);
         }
-        if (out.count) nvlog("static sampler: %s binds %lu constexpr sampler(s) with their own state", fn->_fname.UTF8String, (unsigned long)out.count);
-        fn->_staticSamplers = out.count ? [out copy] : nil;
+        if (count) nvlog("static sampler: %s binds %u constexpr sampler(s) with their own state", fn->_fname.UTF8String, count);
+        fn->_staticCount = count;
         fn->_staticKeepMask = keep;
         atomic_store_explicit(&fn->_staticSamplersReady, 1, memory_order_release);
     }
-    return fn->_staticSamplers;
+    return fn->_staticCount;
 }
 static int nvmtl_static_samplers_on(void)
 {
@@ -293,18 +297,20 @@ void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn
 {
     if (!cb || !fn) return;
     const int wantStatics = nvmtl_static_samplers_on();
-    NSArray<NSArray *> *statics = wantStatics ? nvmtl_static_samplers(fn) : nil;
+    const uint32_t nStatics = wantStatics ? nvmtl_static_samplers_init(fn) : 0u;
     NSArray<NVMTLEmbeddedPlan *> *embedded = nvmtl_embedded_plan(fn);
     // give the app back any sampler slot an earlier shader parked its own sampler in and this one leaves alone
-    const uint32_t keep = (wantStatics ? fn->_staticKeepMask : 0u) | fn->_embeddedKeepMask;
-    nvmtl_vk_parked_samplers_keep(&cb->_c, set, keep);
-    if (statics) {
-        for (NSArray *pair in statics) {
-            NVMTLSamplerState *s = pair[1];
-            nvmtl_retain_resource(cb, s);
-            if (nvmtl_vk_bind_parked_sampler(&cb->_c, set, [pair[0] unsignedIntValue], &s->_s))
-                nvlog("static sampler slot %@: bind FAILED", pair[0]);
-        }
+    if (!nvmtl_vk_parked_samplers_empty(&cb->_c, set)) {
+        const uint32_t keep = (wantStatics ? fn->_staticKeepMask : 0u) | fn->_embeddedKeepMask;
+        nvmtl_vk_parked_samplers_keep(&cb->_c, set, keep);
+    }
+    for (uint32_t k = 0; k < nStatics; k++) {
+        NVMTLSamplerState *s = (NVMTLSamplerState *)fn->_staticObjs[k];
+        const uint32_t slot = fn->_staticSlots[k];
+        if (nvmtl_vk_parked_sampler_is(&cb->_c, set, slot, &s->_s)) continue;
+        nvmtl_retain_resource(cb, s);
+        if (nvmtl_vk_bind_parked_sampler(&cb->_c, set, slot, &s->_s))
+            nvlog("static sampler slot %u: bind FAILED", slot);
     }
     if (!embedded) return;
     extern int nvmtl_vk_emb_same(nvk_cmdbuf *, uint32_t, const void *, const uint64_t *, uint32_t);

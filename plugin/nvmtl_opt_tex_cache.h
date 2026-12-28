@@ -37,7 +37,10 @@ typedef struct {
 static inline int nvmtl_otc_default_on(const char *progname, const char *env)
 {
     if (env && env[0]) return env[0] != '0';
-    return progname && !strcmp(progname, "WindowServer");
+    if (!progname) return 0;
+    return !strcmp(progname, "WindowServer") || !strcmp(progname, "Dock") ||
+        !strcmp(progname, "ControlCenter") || !strcmp(progname, "Finder") ||
+        !strcmp(progname, "SystemUIServer") || !strcmp(progname, "NotificationCenter");
 }
 
 static inline size_t nvmtl_otc_budget_bytes(uint64_t vram_bytes)

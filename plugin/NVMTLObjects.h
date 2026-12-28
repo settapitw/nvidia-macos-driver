@@ -72,7 +72,8 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->
 @interface NVMTLFunction : NSObject <MTLFunction> { @public NSData *_spirv; NSString *_fname; NSString *_stage; NSString *_air; NSDictionary *_fc; NSArray *_embedded; unsigned char _bcHash[32]; BOOL _bcHashed;
   NSDictionary *_refl; NSDictionary *_airNames; NSArray *_arguments;
   id _lib; id _fcv; NSString *_specName; BOOL _needsLink;
-  NSArray *_staticSamplers; NSArray *_embeddedPlan; uint32_t _staticKeepMask, _embeddedKeepMask;
+  uint32_t _staticSlots[32]; __strong id _staticObjs[32]; uint32_t _staticCount;
+  NSArray *_embeddedPlan; uint32_t _staticKeepMask, _embeddedKeepMask;
   _Atomic int _staticSamplersReady, _embeddedPlanReady; } @end
 NSDictionary *nvmtl_function_reflection(NVMTLFunction *function);
 NSDictionary *nvmtl_air_names(NVMTLFunction *function);

@@ -22,6 +22,7 @@ typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int
                  uint32_t reg; /* handle in the live GPU-range registry (nvmtl_live.h), 0 when unregistered */
                  int fresh; /* host-visible memory from its own vkAllocateMemory: zeroed by the kernel, never recycled */
                  uint64_t parked_ns; /* when the buffer park took it (CLOCK_UPTIME_RAW) */  void *lost_mem; int bind_lost;
+                 uint64_t bda; /* cached VkDeviceAddress (nvmtl_vk_buffer_address); 0 until first queried */
                  uint8_t hz_ut; /* hazard model: 0 not yet known, 1 tracked, 2 untracked (Metal hazardTrackingMode) */ } nvk_buffer;
 #include "nvmtl_sample_positions.h"
 #include "nvmtl_fault_context.h"
@@ -136,6 +137,17 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  /* the encoder's depth bounds (setDepthTestMinBound:maxBound:), re-emitted when a pipeline that has them as
                     dynamic state is bound, since binding a pipeline without them leaves that state undefined */
                  uint8_t db_on; float db_lo, db_hi;
+                 /* cached Vulkan graphics dynamic state and bindings to skip redundant vkCmd* calls per draw */
+                 void *graphics_fetch_layout, *graphics_fetch_set;
+                 void *bound_idx_buf; size_t bound_idx_off; int bound_idx_type; uint8_t bound_idx_valid;
+                 void *vb_buf[32]; uint64_t vb_off[32]; uint32_t vb_stride[32]; uint32_t vb_valid, vb_last_dyn;
+                 float dyn_vp[6]; int32_t dyn_sc[4]; float dyn_blend[4]; float dyn_dbias[3];
+                 uint8_t dyn_vp_valid, dyn_sc_valid, dyn_cull_valid, dyn_cull_mode;
+                 uint8_t dyn_topo_valid, dyn_topo_restart, dyn_blend_valid, dyn_dbias_valid;
+                 uint8_t dyn_depth_valid, dyn_depth_test, dyn_depth_write, dyn_depth_cmp;
+                 uint32_t dyn_st_f[6], dyn_st_b[6];
+                 uint8_t dyn_st_valid, dyn_st_enable, dyn_st_ref_valid;
+                 uint8_t dyn_poly_valid, dyn_poly_line, dyn_prov_valid, dyn_prov_last, dyn_dclip_valid, dyn_dclip_on;
                  int dead; /* made after the device was lost: records nothing, submits as "device removed" (nvmtl_vk_cmd_begin) */
                } nvk_cmdbuf;
 int  nvmtl_vk_init(void);
@@ -276,6 +288,8 @@ int  nvmtl_vk_sampler_create_desc(const nvmtl_sampler_desc *desc, nvk_sampler *o
 void nvmtl_vk_sampler_destroy(nvk_sampler *s);
 int  nvmtl_vk_bind_sampler(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_sampler *s);
 int  nvmtl_vk_bind_parked_sampler(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_sampler *s);
+int  nvmtl_vk_parked_sampler_is(nvk_cmdbuf *c, uint32_t set, uint32_t index, const nvk_sampler *s);
+int  nvmtl_vk_parked_samplers_empty(nvk_cmdbuf *c, uint32_t set);
 void nvmtl_vk_parked_samplers_keep(nvk_cmdbuf *c, uint32_t set, uint32_t keep);
 void nvmtl_vk_cmd_bind_set(nvk_cmdbuf *c, nvk_pipeline *p);
 int  nvmtl_vk_compute_pipeline_create(const void *cs, size_t n, nvk_pipeline *out);
